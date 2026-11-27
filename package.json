@@ -1,0 +1,38 @@
+{
+  "name": "clawtask",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "dev": "cf dev",
+    "build": "cf build",
+    "typecheck": "tsc --noEmit",
+    "test": "node --disable-warning=ExperimentalWarning --experimental-transform-types --test tests/*.test.ts",
+    "deploy": "node scripts/deploy.mjs"
+  },
+  "dependencies": {
+    "cron-parser": "5.10.7",
+    "qrcode": "1.5.4"
+  },
+  "devDependencies": {
+    "@cloudflare/vite-plugin": "2.0.0-rc.6",
+    "@cloudflare/workers-types": "latest",
+    "cf": "1.0.0-rc.6",
+    "esbuild": "^0.27.0",
+    "typescript": "latest",
+    "vite": "8.4.0"
+  },
+  "cloudflare": {
+    "bindings": {
+      "ADMIN_PASSWORD": {
+        "description": "管理员密码，至少 16 个字符"
+      },
+      "DATA_KEY": {
+        "description": "64 位十六进制加密密钥（32 字节随机值）"
+      }
+    }
+  }
+}

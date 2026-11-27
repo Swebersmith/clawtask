@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>ClawTask</title>
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/web/style.css">
+  <script type="module" src="/web/app.js"></script>
+</head>
+<body>
+  <main id="login" class="login" hidden>
+    <form id="login-form" class="login-card">
+      <a class="brand" href="#"><img src="/icon.svg" alt="" width="34" height="34">ClawTask</a>
+      <h1>登录管理后台</h1>
+      <label>管理员密码<input id="password" type="password" autocomplete="current-password" required></label>
+      <button class="primary">登录</button>
+      <p class="error" id="login-message" role="alert"></p>
+    </form>
+  </main>
+  <div id="app" hidden>
+    <aside class="sidebar">
+      <a class="brand" href="#overview"><img src="/icon.svg" alt="" width="32" height="32">ClawTask</a>
+      <nav aria-label="主导航">
+        <a href="#overview" data-page="overview"><span aria-hidden="true">⌂</span>概览</a>
+        <a href="#chat" data-page="chat"><span aria-hidden="true">◇</span>AI 对话</a>
+        <a href="#tasks" data-page="tasks"><span aria-hidden="true">☷</span>任务管理</a>
+        <a href="#runs" data-page="runs"><span aria-hidden="true">◷</span>执行记录</a>
+        <a href="#wechat" data-page="wechat"><span aria-hidden="true">◎</span>微信连接</a>
+        <a href="#settings" data-page="settings"><span aria-hidden="true">⚙</span>设置</a>
+      </nav>
+      <div class="sidebar-foot"><button id="theme" class="ghost" type="button">深色模式</button><button id="logout" class="ghost" type="button">退出</button></div>
+    </aside>
+    <main class="main">
+      <header class="top"><span id="breadcrumb">工作台</span><span id="zone"></span></header>
+      <div class="workspace" id="workspace" aria-live="polite"></div>
+    </main>
+  </div>
+  <div id="toast" class="toast" role="status" hidden></div>
+  <dialog id="dialog"><div id="dialog-content"></div></dialog>
+</body>
+</html>
