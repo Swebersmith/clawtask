@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
-import { definition, nextRun, publicUrl, reserve, seal, settings, unseal } from '../src/core.ts';
+import { definition, nextRun, publicUrl, remote, reserve, seal, settings, unseal } from '../src/core.ts';
 import type { Env } from '../src/core.ts';
 import { changeTask, confirm, history, proposeDeletion, saveTask, tasks, tick } from '../src/tasks.ts';
 import { chat } from '../src/chat.ts';
@@ -104,6 +104,15 @@ test('invalid destination rejected and AEAD is bound to the secret purpose', asy
   await assert.rejects(unseal(env,'search_key',result));
   const cfg = await settings(env.DB);
   assert.throws(()=>definition({ ...reminder(),type:'website',params:{urls:['https://www.cloudflare.com/']} },cfg),/批准/);
+});
+test('outbound requests block redirects before any second fetch', async () => {
+  const original = globalThis.fetch;
+  globalThis.fetch = async (_input, init) => {
+    assert.equal(init?.redirect, 'manual');
+    return new Response(null, { status: 302, headers: { Location: 'https://other.example.com.cn/' } });
+  };
+  try { await assert.rejects(remote(new URL('https://example.com.cn/')), /重定向/); }
+  finally { globalThis.fetch = original; }
 });
 test('retry schedule after source failure and notify only at exhaustion', async () => {
   const { env, sql } = environment(), cfg = await settings(env.DB);

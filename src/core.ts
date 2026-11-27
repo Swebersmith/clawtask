@@ -168,7 +168,12 @@ export async function body(request: Request, max = 32_768) {
 }
 
 export async function remote(url: URL, init: RequestInit = {}, ms = 6_000) {
-  return fetch(url, { ...init, redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(ms) });
+  const response = await fetch(url, { ...init, redirect: 'manual', cache: 'no-store', signal: AbortSignal.timeout(ms) });
+  if (response.status >= 300 && response.status < 400) {
+    void response.body?.cancel().catch(() => {});
+    throw new Problem('来源要求重定向，请使用最终 HTTPS 地址', 502);
+  }
+  return response;
 }
 
 export interface Schedule { type: 'once' | 'interval' | 'cron'; at?: number; minutes?: number; expression?: string; timezone: string }
