@@ -46,7 +46,7 @@ npm run deploy
 
 部署脚本查找或创建名为 `clawtask-db` 的 D1 数据库，执行 `migrations/` 里的迁移，再部署 Worker。使用 `CLAWTASK_DATABASE_ID` 可固定现有库，使用 `CLAWTASK_DATABASE` 可修改建库名称。可执行 `npm run deploy -- --secrets-file /path/to/worker-secrets.json` 首次上传运行时机密。该 JSON 文件为 `{"ADMIN_PASSWORD":"…","DATA_KEY":"…"}`，请勿提交到仓库。用 Cloudflare 托管域名时需已启用账户的 `workers.dev` 子域名。若配置自定义域，在根区已接入 Cloudflare 的前提下设置 `CLAWTASK_DOMAIN` 后重新部署。不同实例需要不同 Worker 和数据库，分别配置 `CLAWTASK_WORKER`、`CLAWTASK_DATABASE`。
 
-本地开发时先复制 `.dev.vars.example` 为 `.dev.vars` 并修改机密。在当前终端设置 `CLAWTASK_DATABASE_ID=00000000-0000-4000-8000-000000000001`，然后运行 `npx cf d1 migrations apply 00000000-0000-4000-8000-000000000001 --local` 和 `npm run dev`。PowerShell 可用 `$env:CLAWTASK_DATABASE_ID='00000000-0000-4000-8000-000000000001'` 设置。本地 Workers AI 模拟可能需要接入 Cloudflare 或配置兼容 API。测试命令是 `npm run typecheck`、`npm test` 和 `npm run build`。
+本地开发时先复制 `.dev.vars.example` 为 `.dev.vars` 并修改机密。在当前终端设置 `CLAWTASK_DATABASE_ID=00000000-0000-4000-8000-000000000001`，然后运行 `npx cf d1 migrations apply 00000000-0000-4000-8000-000000000001 --local` 和 `npm run dev`。PowerShell 可用 `$env:CLAWTASK_DATABASE_ID='00000000-0000-4000-8000-000000000001'` 设置。本地可配置兼容 AI API，或登录 Cloudflare 并设置 `CLAWTASK_REMOTE_AI=1` 使用远程 Workers AI。测试命令是 `npm run typecheck`、`npm test` 和 `npm run build`。
 
 ### Cloudflare Workers Builds
 
