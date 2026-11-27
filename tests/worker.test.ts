@@ -81,7 +81,7 @@ test('scoped confirmation, multi-delete, and stale selection', async () => {
 test('owner command creates recurring AI news, scheduled execution lists actual links', async () => {
   const { env, sql } = environment(), cfg = await settings(env.DB);
   env.AI = { run: async (_name: string, payload: any) => ({ response:payload.response_format ?
-    JSON.stringify({ action:'create',task:{title:'AI 新闻',type:'summary',schedule:{type:'cron',expression:'0 8 * * *'}} }) :
+    { action:'create',task:{title:'AI 新闻',type:'summary',schedule:{type:'cron',expression:'0 8 * * *'}} } :
     '报道记录了公开模型发布 [1]。', usage:{prompt_tokens:80,completion_tokens:30} }) } as unknown as Ai;
   assert.match(await chat(env,cfg,'wx:owner','每天早上8点给我总结最新AI新闻'), /已创建/);
   const [row] = await tasks(env.DB);

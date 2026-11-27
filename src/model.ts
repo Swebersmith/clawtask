@@ -32,14 +32,16 @@ export async function model(env: Env, config: Settings, system: string, input: s
     throw new Problem('模型请求失败、超时或结构化输出不可用', 502);
   }
   const message = Array.isArray(data.choices) ? dict(dict(data.choices[0]).message) : {};
-  const text = str(message.content ?? data.response, 9000);
-  if (!text) throw new Problem('模型返回空内容', 502);
+  const output = message.content ?? data.response;
   const tokens = dict(data.usage);
   const rows = ['prompt_tokens', 'completion_tokens'].flatMap(key =>
     typeof tokens[key] === 'number' && Number.isSafeInteger(tokens[key]) && tokens[key] > 0 ?
       [env.DB.prepare('INSERT INTO usage VALUES(?,?,?) ON CONFLICT(day,kind) DO UPDATE SET count=count+excluded.count')
         .bind(day(), key, tokens[key])] : []);
   if (rows.length) await env.DB.batch(rows);
+  if (structured && output && typeof output === 'object' && !Array.isArray(output)) return dict(output);
+  const text = str(output, 9000);
+  if (!text) throw new Problem('模型返回空内容', 502);
   if (!structured) return text;
   try { return dict(JSON.parse(text.replace(/^```(?:json)?\s*|\s*```$/gi, ''))); }
   catch { throw new Problem('模型未返回可验证的任务指令', 502); }
