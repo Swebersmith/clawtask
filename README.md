@@ -54,6 +54,8 @@ npm run deploy
 
 更新代码后推送 `main`，在 Cloudflare Builds 确认构建和部署成功。默认命令会应用待处理迁移。生产迁移采用新增 SQL 文件的方式升级。自定义域和数据库标识也可配置在构建环境。应用 Secrets 保存在 Worker 设置中。不要用构建环境替换运行时 Secrets。
 
+如果用仅限 `clawtask` 的 Individual Workers Editor 令牌，先由管理员完成建库和迁移，并把实际数据库 UUID 添加为 `CLAWTASK_DATABASE_ID`。Cloudflare 构建命令填 `npm run typecheck && npm test && npm run build`，部署命令填 `npx cf deploy --prebuilt --no-provision`。采用此方式时，发布包含新迁移的版本前先由管理员应用迁移。
+
 [Cloudflare GitHub 集成](https://developers.cloudflare.com/workers/ci-cd/builds/git-integration/github-integration/) · [Cloudflare CLI](https://developers.cloudflare.com/cf/) · [一键部署说明](https://developers.cloudflare.com/workers/platform/deploy-buttons/)
 
 ## 配置微信和模型
