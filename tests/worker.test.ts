@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
-import { definition, nextRun, publicUrl, remote, reserve, seal, settings, unseal } from '../src/core.ts';
+import { definition, nextRun, publicUrl, remote, reserve, seal, secretIssue, settings, unseal } from '../src/core.ts';
 import type { Env } from '../src/core.ts';
 import { changeTask, confirm, history, proposeDeletion, saveTask, tasks, tick } from '../src/tasks.ts';
 import { chat } from '../src/chat.ts';
@@ -36,6 +36,14 @@ function environment() {
   return { env: { DB: db, DATA_KEY: '2b'.repeat(32) } as unknown as Env, sql };
 }
 const reminder = (title = '整理资料') => ({ title, type:'reminder', schedule:{type:'interval',minutes:30}, params:{text:title} });
+
+test('admin secret requires a non-empty password of any length and a valid data key', () => {
+  const { env } = environment();
+  assert.equal(secretIssue({ ...env, ADMIN_PASSWORD: 'example8' }), null);
+  assert.equal(secretIssue({ ...env, ADMIN_PASSWORD: 'x' }), null);
+  assert.match(secretIssue({ ...env, ADMIN_PASSWORD: '' })!, /ADMIN_PASSWORD/);
+  assert.match(secretIssue({ ...env, ADMIN_PASSWORD: 'example8', DATA_KEY: 'invalid' })!, /DATA_KEY/);
+});
 
 test('5-field schedule respects Asia/Shanghai and DST; rejects non-determinism', async () => {
   const { env } = environment(), cfg = await settings(env.DB);

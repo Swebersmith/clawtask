@@ -28,7 +28,7 @@
   "cloudflare": {
     "bindings": {
       "ADMIN_PASSWORD": {
-        "description": "管理员密码，至少 16 个字符"
+        "description": "后台登录密码，不能为空"
       },
       "DATA_KEY": {
         "description": "64 位十六进制加密密钥（32 字节随机值）"

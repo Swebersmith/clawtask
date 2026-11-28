@@ -25,7 +25,7 @@ Workers 托管 API 和统一的分钟 Cron Trigger，Static Assets 托管后台�
 ### 一键部署
 
 1. 点击上方按钮，连接 GitHub 和 Cloudflare。Worker 名称默认 `clawtask`。部署命令填 `npm run deploy`。如果平台已提供构建输出，仍使用该命令，它会处理迁移。
-2. 在 Worker **设置 → 变量和机密** 添加 `ADMIN_PASSWORD`（至少 16 字符）和 `DATA_KEY`（32 字节随机密钥，以 64 位十六进制输入）。将这两个变量标为机密。运行时从 Workers Secrets 获取。
+2. 在 Worker **设置 → 变量和机密** 添加 `ADMIN_PASSWORD`（后台登录密码，不能为空）和 `DATA_KEY`（32 字节随机密钥，以 64 位十六进制输入）。将两项标为机密。`DATA_KEY` 用于加密微信凭证和自定义 API 密钥，登录时只需输入 `ADMIN_PASSWORD`。
 3. 打开 Worker 地址。先访问 `/api/health`，返回 `ready: true` 后使用管理员密码登录。
 
 可以用本地 Node 生成随机值，然后分别填写两个字段。

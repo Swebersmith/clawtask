@@ -1,4 +1,4 @@
-import { audit, body, day, equal, int, json, Problem, reserve, seal, sessionSignature, settings, str, validSecrets, editSettings } from './core.ts';
+import { audit, body, day, equal, int, json, Problem, reserve, seal, secretIssue, sessionSignature, settings, str, editSettings } from './core.ts';
 import type { Env } from './core.ts';
 import { chat, memoryRows, storeMemory } from './chat.ts';
 import { model } from './model.ts';
@@ -22,7 +22,7 @@ function setCookie(request: Request, value: string, age: number) {
 }
 async function signIn(env: Env, request: Request) {
   const login = await body(request, 4096);
-  const password = str(login.password, 256);
+  const password = typeof login.password === 'string' ? login.password : '';
   const window = Math.floor(Date.now() / 60_000);
   if (!await reserve(env.DB, 'login:' + window, 10)) throw new Problem('登录尝试过多，请一分钟后重试', 429);
   if (!await equal(password, env.ADMIN_PASSWORD!)) throw new Problem('密码错误', 401);
@@ -36,11 +36,12 @@ async function api(request: Request, env: Env, url: URL) {
   const path = url.pathname;
   const method = request.method;
   if (path === '/api/health' && method === 'GET') {
-    const ready = validSecrets(env);
+    const ready = !secretIssue(env);
     const database = !!(await env.DB.prepare("SELECT name FROM sqlite_master WHERE name='tasks'").first());
     return json({ service: 'clawtask', ready: ready && database }, ready && database ? 200 : 503);
   }
-  if (!validSecrets(env)) throw new Problem('部署尚未配置 ADMIN_PASSWORD 和 DATA_KEY', 503);
+  const issue = secretIssue(env);
+  if (issue) throw new Problem(issue, 503);
   if (method !== 'GET' && request.headers.get('Origin') !== url.origin) throw new Problem('请求来源无效', 403);
   if (path === '/api/login' && method === 'POST') return signIn(env, request);
   if (!await authenticated(env, request)) throw new Problem('请登录管理后台', 401);
@@ -151,7 +152,7 @@ export default {
     }
   },
   async scheduled(event: ScheduledController, env: Env) {
-    if (!validSecrets(env)) return;
+    if (secretIssue(env)) return;
     const config = await settings(env.DB);
     const poll = config.poll ? wechatCall(env, 'poll').then(response => {
       if (!response.ok) throw new Error('WeChat poll failed');
