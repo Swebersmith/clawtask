@@ -22,6 +22,16 @@ export const int = (value: unknown, low: number, high: number, fallback: number)
 export const day = () => new Date().toISOString().slice(0, 10);
 export const minute = 60_000;
 export const newsFeed = 'https://www.theverge.com/rss/ai-artificial-intelligence/index.xml';
+export const societyFeed = 'https://feeds.bbci.co.uk/news/world/rss.xml';
+export const engineeringFeed = 'https://spectrum.ieee.org/feeds/topic/robotics.rss';
+
+export function summaryFeeds(topic: string) {
+  const sources = [];
+  if (/社会|时事|要闻|新闻热点|热点事件|world news/i.test(topic)) sources.push(societyFeed);
+  if (/\bai\b|人工智能|大模型/i.test(topic)) sources.push(newsFeed);
+  if (/机械|工程|制造|机器人|automation|robotics/i.test(topic)) sources.push(engineeringFeed);
+  return sources.length ? sources : [newsFeed];
+}
 
 export interface Settings {
   timezone: string;
@@ -68,9 +78,10 @@ export function publicUrl(input: unknown): URL {
 }
 
 const builtin = new Set(['api.github.com', 'www.theverge.com', 'venturebeat.com', 'techcrunch.com']);
+const builtinFeeds = new Set([societyFeed, engineeringFeed]);
 export function allowedUrl(value: unknown, config: Settings) {
   const url = publicUrl(value);
-  if (!builtin.has(url.hostname) && !config.hosts.includes(url.hostname)) throw new Problem('请先在设置中批准该域名：' + url.hostname);
+  if (!builtin.has(url.hostname) && !builtinFeeds.has(url.href) && !config.hosts.includes(url.hostname)) throw new Problem('请先在设置中批准该域名：' + url.hostname);
   return url;
 }
 
@@ -190,7 +201,7 @@ export interface Definition {
   title: string;
   type: 'reminder' | 'website' | 'rss' | 'github' | 'github-search' | 'api' | 'summary';
   schedule: Schedule;
-  params: { text: string; urls: string[]; repo: string; query: string; path: string; operator: string; value: string };
+  params: { text: string; reminder?: string; urls: string[]; repo: string; query: string; path: string; operator: string; value: string };
   notify: boolean;
   retries: number;
 }
@@ -222,13 +233,13 @@ export function definition(input: unknown, config: Settings): Definition {
     nextRun(s, Date.now());
   } else throw new Problem('未知时间计划');
   const p = {
-    text: str(params.text, 800), urls: Array.isArray(params.urls) ? params.urls.slice(0, 3).map(url => allowedUrl(url, config).href) : [],
+    text: str(params.text, 800), reminder: type === 'summary' ? str(params.reminder, 800) : '',
+    urls: Array.isArray(params.urls) ? params.urls.slice(0, 3).map(url => allowedUrl(url, config).href) : [],
     repo: str(params.repo, 150), query: str(params.query, 200), path: str(params.path, 160),
     operator: str(params.operator, 20) || 'change', value: str(params.value, 200)
   };
   if (['website','rss','api'].includes(type) && !p.urls.length) throw new Problem('该任务需要来源地址');
   if (type === 'github' && !/^[\w.-]+\/[\w.-]+$/.test(p.repo)) throw new Problem('请输入 owner/repo');
   if (!['change','eq','ne','gt','gte','lt','lte'].includes(p.operator)) throw new Problem('条件运算符无效');
-  if (type === 'summary' && !p.urls.length && !p.query) p.urls = [newsFeed];
   return { title, type, schedule: s, params: p, notify: raw.notify !== false, retries: int(raw.retries, 0, 3, 2) };
 }

@@ -290,14 +290,16 @@ function editor(task) {
     field('JSON 路径（点分）','path',p.path || ''),field('条件','operator',p.operator || 'change',{change:'值变化',eq:'等于',ne:'不等于',gt:'大于',gte:'大于等于',lt:'小于',lte:'小于等于'}),
     field('比较值','value',p.value || ''),field('最大重试次数（0–3）','retries',def?.retries ?? 2,null,'number'));
   form.append(grid,field('来源地址（每行一条，最多 3 条）','urls',(p.urls || []).join('\n'),null,'textarea'),
-    field('提醒内容','text',p.text || '',null,'textarea'),field('推送到微信','notify',def?.notify ?? true,null,'checkbox'));
+    field('提醒内容','text',p.text || '',null,'textarea'),
+    field('附加提醒（单独发送，可留空）','reminder',def?.type === 'reminder' ? p.text || def.title : p.reminder || '',null,'textarea'),
+    field('推送到微信','notify',def?.notify ?? true,null,'checkbox'));
   const f = form.elements;
   f.title.required = true;
   const sync = () => {
     const m = f.mode.value, t = f.type.value;
     for (const [key,show] of Object.entries({ clock:['daily','weekly','monthly'].includes(m), weekday:m==='weekly', monthday:m==='monthly', minutes:m==='interval', at:m==='once', cron:m==='cron',
       repo:t==='github', query:['github-search','summary'].includes(t), path:t==='api', operator:t==='api', value:t==='api'&&f.operator.value!=='change',
-      urls:['website','rss','api','summary'].includes(t), text:t==='reminder' })) f[key].parentElement.hidden = !show;
+      urls:['website','rss','api','summary'].includes(t), text:t==='reminder', reminder:t==='summary' })) f[key].parentElement.hidden = !show;
   };
   form.onchange = sync;
   sync();
@@ -313,7 +315,8 @@ function editor(task) {
         title:f.title.value,type:t,notify:f.notify.checked,retries:Number(f.retries.value),
         schedule:{ type:['once','interval'].includes(m)?m:'cron', timezone:f.timezone.value,
           ...(m==='once'?{at:f.at.value}:m==='interval'?{minutes:Number(f.minutes.value)}:{expression}) },
-        params:{ text:f.text.value, urls:f.urls.parentElement.hidden?[]:f.urls.value.split('\n').map(line=>line.trim()).filter(Boolean),
+        params:{ text:f.text.value, reminder:t==='summary' ? f.reminder.value : '',
+          urls:f.urls.parentElement.hidden?[]:f.urls.value.split('\n').map(line=>line.trim()).filter(Boolean),
           repo:f.repo.value,query:f.query.value,path:f.path.value,operator:f.operator.value,value:f.value.value }
       });
       $('#dialog').close(); toast('任务已保存'); await render();

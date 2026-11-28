@@ -2,6 +2,7 @@ import { DurableObject } from 'cloudflare:workers';
 import { audit, body, day, dict, json, minute, Problem, readText, remote, reserve, seal, settings, str, unseal } from './core.ts';
 import type { Env, Settings } from './core.ts';
 import { chat } from './chat.ts';
+import { runMessages } from './tasks.ts';
 
 const origin = 'https://ilinkai.weixin.qq.com';
 const version = '2.4.8';
@@ -235,16 +236,28 @@ export class WeChat extends DurableObject<Env> {
     this.delivering = true;
     const db = this.env.DB;
     try {
-      const run = await db.prepare("SELECT id,title,result,error,finished_at FROM runs WHERE delivery='pending' ORDER BY scheduled_at LIMIT 1")
-        .first<{id:string; title:string; result:string | null; error:string | null; finished_at:number}>();
+      const run = await db.prepare("SELECT id,title,definition,result,error,delivery_part FROM runs WHERE delivery='pending' ORDER BY scheduled_at LIMIT 1")
+        .first<{id:string; title:string; definition:string; result:string | null; error:string | null; delivery_part:number}>();
       await db.prepare("UPDATE runs SET delivery='unknown',delivery_error='发送中断，微信送达状态未知' WHERE delivery='sending' AND delivery_started_at<?")
         .bind(Date.now() - 4 * minute).run();
       if (!run) return;
       const claim = await db.prepare("UPDATE runs SET delivery='sending',delivery_started_at=? WHERE id=? AND delivery='pending'").bind(Date.now(), run.id).run();
       if (!claim.meta.changes) return;
       let state = 'accepted', failure: string | null = null;
-      try { await this.send(run.title + '\n' + (run.result ?? '执行失败：' + run.error), 'clawtask-run-' + run.id); }
-      catch (error) { state = error instanceof Problem && error.status === 409 ? 'blocked' : 'failed'; failure = error instanceof Problem ? error.message : '发送状态未知'; }
+      const messages = runMessages(run);
+      const bindingId = (await this.load<Binding>('binding'))?.id;
+      let index = run.delivery_part;
+      try {
+        for (; index < messages.length; index++) {
+          const id = 'clawtask-run-' + run.id + (messages.length > 1 ? '-' + (index + 1) : '');
+          await this.send(messages[index], id, bindingId);
+          const saved = await db.prepare("UPDATE runs SET delivery_part=? WHERE id=? AND delivery='sending'").bind(index + 1, run.id).run();
+          if (!saved.meta.changes) return;
+        }
+      } catch (error) {
+        state = error instanceof Problem && error.status === 409 ? 'blocked' : 'failed';
+        failure = (messages.length > 1 ? '第 ' + (index + 1) + '/' + messages.length + ' 条：' : '') + (error instanceof Problem ? error.message : '发送状态未知');
+      }
       await db.prepare("UPDATE runs SET delivery=?,delivery_error=? WHERE id=? AND delivery IN ('sending','unknown')").bind(state, failure, run.id).run();
     } finally { this.delivering = false; }
   }

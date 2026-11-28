@@ -1,16 +1,16 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
-import { definition, nextRun, publicUrl, remote, reserve, seal, secretIssue, secretStatus, settings, unseal } from '../src/core.ts';
+import { definition, engineeringFeed, newsFeed, nextRun, publicUrl, remote, reserve, seal, secretIssue, secretStatus, settings, societyFeed, unseal } from '../src/core.ts';
 import type { Env } from '../src/core.ts';
-import { changeTask, confirm, history, proposeDeletion, saveTask, tasks, tick } from '../src/tasks.ts';
+import { changeTask, confirm, history, proposeDeletion, runMessages, saveTask, tasks, tick } from '../src/tasks.ts';
 import { chat } from '../src/chat.ts';
 import { execute, feed } from '../src/tools.ts';
 
 function environment() {
   const sql = new DatabaseSync(':memory:');
-  sql.exec(readFileSync('migrations/0001_initial.sql', 'utf8'));
+  for (const file of readdirSync('migrations').filter(name => name.endsWith('.sql')).sort()) sql.exec(readFileSync('migrations/' + file, 'utf8'));
   const db = {
     prepare(query: string, values: any[] = []) {
       const prep = sql.prepare(query);
@@ -36,6 +36,66 @@ function environment() {
   return { env: { DB: db, DATA_KEY: '2b'.repeat(32) } as unknown as Env, sql };
 }
 const reminder = (title = '整理资料') => ({ title, type:'reminder', schedule:{type:'interval',minutes:30}, params:{text:title} });
+
+test('test-message chat bypasses AI and propagates the real delivery outcome', async () => {
+  const { env } = environment(), cfg = await settings(env.DB);
+  let calls = 0;
+  const send = async () => { calls++; };
+  assert.match(await chat(env, cfg, 'web', '你先发给我一个测试消息我看看。', send), /已接受/);
+  assert.match(await chat(env, cfg, 'wx:owner', '给我发一条测试消息', send), /测试消息/);
+  assert.equal(calls, 1);
+  await assert.rejects(chat(env, cfg, 'web', '发送微信测试消息', async () => { throw Error('请先绑定微信'); }), /请先绑定微信/);
+});
+
+test('changing recurrence and adding a digest preserves the reminder hour and content', async () => {
+  const { env } = environment(), cfg = await settings(env.DB);
+  const task = await saveTask(env.DB, cfg, {...reminder(),schedule:{type:'once',at:'2030-01-01T22:00:00+08:00'}});
+  env.AI = {run:async () => ({response:{action:'update',id:task.id,task:{type:'summary',schedule:{type:'cron',expression:'0 8 * * *'}}}})} as unknown as Ai;
+  await chat(env, cfg, 'web', '改成每天，还是同一个任务，同时总结当天的社会、AI 和机械领域热点。');
+  const [saved] = await tasks(env.DB);
+  assert.equal(saved.id, task.id);
+  assert.equal(saved.definition.schedule.expression,'0 22 * * *');
+  assert.equal(saved.definition.params.reminder,'整理资料');
+  assert.match(saved.definition.params.query,/社会、AI 和机械/);
+  assert.deepEqual(runMessages({...saved,definition:JSON.stringify(saved.definition),result:'今日摘要',error:null}), ['整理资料','整理资料\n今日摘要']);
+  const date = saved.next_at;
+  await chat(env, cfg, 'web', '增加一条社会资讯。');
+  assert.equal((await tasks(env.DB))[0].next_at,date);
+});
+
+test('a model-created digest patch reuses the explicitly referred reminder', async () => {
+  const { env } = environment(), cfg = await settings(env.DB);
+  const task = await saveTask(env.DB, cfg, {...reminder('资料提醒'),schedule:{type:'cron',expression:'0 22 * * *'}});
+  env.AI = {run:async () => ({response:{action:'create',task:{title:'资料与社会摘要',type:'summary',schedule:{type:'cron',expression:'0 8 * * *'}}}})} as unknown as Ai;
+  await chat(env,cfg,'web','在提醒我整理资料的同时总结当天社会热点。');
+  const rows = await tasks(env.DB);
+  assert.equal(rows.length,1);
+  assert.equal(rows[0].id,task.id);
+  assert.equal(rows[0].definition.schedule.expression,'0 22 * * *');
+  assert.equal(rows[0].definition.params.reminder,'资料提醒');
+});
+
+test('a cross-topic digest uses all three built-in feeds and keeps a separate reminder', async () => {
+  const { env } = environment(), cfg = await settings(env.DB);
+  env.AI = {run:async () => ({response:'摘要'})} as unknown as Ai;
+  const task = definition({...reminder(),type:'summary',params:{query:'社会、AI 和机械热点',reminder:'提醒文本'}},cfg);
+  const seen: string[] = [];
+  const original = globalThis.fetch;
+  globalThis.fetch = async input => {
+    const url = new URL(String(input));
+    seen.push(url.href);
+    return new Response('<rss><item><title>'+url.hostname+'</title><link>'+url.origin+'/article</link></item></rss>');
+  };
+  try {
+    const result = await execute(env,cfg,task,null);
+    assert.deepEqual(seen.sort(),[societyFeed,newsFeed,engineeringFeed].sort());
+    const messages = runMessages({title:task.title,definition:JSON.stringify(task),result:result.text,error:null});
+    assert.equal(messages.length,2);
+    assert.equal(messages[0],'提醒文本');
+    assert.match(messages[1],/feeds\.bbci\.co\.uk/);
+    assert.match(messages[1],/spectrum\.ieee\.org/);
+  } finally { globalThis.fetch = original; }
+});
 
 test('admin secret requires a non-empty password of any length and a valid data key', () => {
   const { env } = environment();

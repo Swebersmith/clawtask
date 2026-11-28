@@ -32,6 +32,11 @@ async function signIn(env: Env, request: Request) {
   return response;
 }
 
+async function testWeChat(env: Env) {
+  if (!await reserve(env.DB, 'wechat_test', 15)) throw new Problem('今日测试消息次数已用完', 429);
+  return wechatCall(env, 'test', {});
+}
+
 async function api(request: Request, env: Env, url: URL) {
   const path = url.pathname;
   const method = request.method;
@@ -53,8 +58,8 @@ async function api(request: Request, env: Env, url: URL) {
     return response;
   }
   if (path === '/api/wechat/status' && method === 'GET') return wechatCall(env, 'status');
-  if (method === 'POST' && ['/api/wechat/qr/start','/api/wechat/qr/status','/api/wechat/test','/api/wechat/unbind'].includes(path)) {
-    if (path.endsWith('/test') && !await reserve(env.DB, 'wechat_test', 15)) throw new Problem('今日测试消息次数已用完', 429);
+  if (path === '/api/wechat/test' && method === 'POST') return testWeChat(env);
+  if (method === 'POST' && ['/api/wechat/qr/start','/api/wechat/qr/status','/api/wechat/unbind'].includes(path)) {
     return wechatCall(env, path.slice('/api/wechat/'.length), await body(request));
   }
   const config = await settings(env.DB);
@@ -90,7 +95,10 @@ async function api(request: Request, env: Env, url: URL) {
     if (!result.meta.changes) throw new Problem('该记录当前无法重发', 409);
     return json({ ok: true });
   }
-  if (path === '/api/chat' && method === 'POST') return json({ reply: await chat(env, config, 'web', str((await body(request)).message, 2001)) });
+  if (path === '/api/chat' && method === 'POST') return json({ reply: await chat(env, config, 'web', str((await body(request)).message, 2001), async () => {
+    const response = await testWeChat(env);
+    if (!response.ok) throw new Problem(str((await response.json<{error?: string}>()).error) || '微信测试消息发送失败', response.status);
+  }) });
   if (path === '/api/settings' && method === 'GET') {
     const keys = (await env.DB.prepare("SELECT key FROM settings WHERE key IN ('model_key','search_key')").all<{key:string}>()).results.map(row => row.key);
     return json({ ...config, modelKeySet: keys.includes('model_key'), searchKeySet: keys.includes('search_key') });

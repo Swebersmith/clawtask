@@ -11,6 +11,12 @@ interface RunRow {
   manual: number; attempts: number; fingerprint: string | null;
 }
 
+export function runMessages(run: { title: string; definition: string; result: string | null; error: string | null }) {
+  const def = JSON.parse(run.definition) as Definition;
+  const result = run.title + '\n' + (run.result ?? '执行失败：' + run.error);
+  return def.type === 'summary' && def.params.reminder ? [def.params.reminder, result] : [result];
+}
+
 export async function tasks(db: D1Database) {
   return (await db.prepare("SELECT * FROM tasks WHERE status!='deleted' ORDER BY created_at DESC LIMIT 100").all<TaskRow>()).results
     .map(row => ({ ...row, definition: JSON.parse(row.definition) as Definition }));
@@ -27,11 +33,12 @@ export async function saveTask(db: D1Database, config: Settings, input: unknown,
   const old = id ? await findTask(db, id) : null;
   if (!old && (await db.prepare("SELECT count(*) AS count FROM tasks WHERE status!='deleted'").first<number>('count') ?? 0) >= 100)
     throw new Problem('已达到 100 个任务上限', 409);
-  const next = nextRun(task.schedule, now);
-  if (next === null) throw new Problem('请选择未来的执行时间');
+  const unchanged = Boolean(old && JSON.stringify(task.schedule) === JSON.stringify((JSON.parse(old.definition) as Definition).schedule));
+  const next = unchanged && old ? old.next_at : nextRun(task.schedule, now);
+  if (next === null && !unchanged) throw new Problem('请选择未来的执行时间');
   const key = old?.id ?? crypto.randomUUID();
   const content = JSON.stringify(task);
-  const status = old?.status === 'paused' ? 'paused' : 'active';
+  const status = old?.status === 'paused' ? 'paused' : unchanged && old?.status === 'finished' ? 'finished' : 'active';
   const operation = old
     ? db.prepare("UPDATE tasks SET title=?,definition=?,status=?,next_at=?,updated_at=?,fingerprint=NULL,last_check=NULL WHERE id=? AND updated_at=? AND status!='deleted'")
       .bind(task.title, content, status, status === 'active' ? next : null, now, key, old.updated_at)
@@ -98,7 +105,7 @@ export async function confirm(db: D1Database, channel: string, code: string) {
 }
 
 export async function history(db: D1Database, id?: string, limit = 30) {
-  const columns = 'id,task_id,title,scheduled_at,started_at,finished_at,duration_ms,status,attempts,result,error,delivery,delivery_error';
+  const columns = 'id,task_id,title,scheduled_at,started_at,finished_at,duration_ms,status,attempts,result,error,delivery,delivery_error,delivery_part';
   return (await (id ? db.prepare('SELECT ' + columns + ' FROM runs WHERE task_id=? ORDER BY scheduled_at DESC LIMIT ?').bind(id, limit)
     : db.prepare('SELECT ' + columns + ' FROM runs ORDER BY scheduled_at DESC LIMIT ?').bind(limit)).all()).results;
 }
@@ -132,7 +139,7 @@ export async function tick(env: Env, config: Settings) {
     const finish = Date.now();
     await env.DB.batch([
       env.DB.prepare("UPDATE runs SET status='success',result=?,error=NULL,finished_at=?,duration_ms=?,delivery=? WHERE id=? AND lease=? AND status='running'")
-        .bind(value.text.slice(0, 9000), finish, finish - now, def.notify && (value.notify || run.manual) ? 'pending' : 'none', run.id, lease),
+        .bind(value.text.slice(0, 9000), finish, finish - now, def.notify && (value.notify || run.manual || def.type === 'summary' && def.params.reminder) ? 'pending' : 'none', run.id, lease),
       env.DB.prepare("UPDATE tasks SET fingerprint=?,last_check=? WHERE id=? AND definition=? AND status!='deleted' AND (last_check IS NULL OR last_check<=?) AND EXISTS(SELECT 1 FROM runs WHERE id=? AND lease=? AND status='success')")
         .bind(value.fingerprint, now, run.task_id, run.definition, now, run.id, lease)
     ]);
