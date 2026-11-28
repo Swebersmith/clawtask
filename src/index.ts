@@ -1,4 +1,4 @@
-import { audit, body, day, equal, int, json, Problem, reserve, seal, secretIssue, sessionSignature, settings, str, editSettings } from './core.ts';
+import { audit, body, day, equal, int, json, Problem, reserve, seal, secretIssue, secretStatus, sessionSignature, settings, str, editSettings } from './core.ts';
 import type { Env } from './core.ts';
 import { chat, memoryRows, storeMemory } from './chat.ts';
 import { model } from './model.ts';
@@ -36,9 +36,10 @@ async function api(request: Request, env: Env, url: URL) {
   const path = url.pathname;
   const method = request.method;
   if (path === '/api/health' && method === 'GET') {
-    const ready = !secretIssue(env);
+    const setup = secretStatus(env);
+    if (!setup.passwordConfigured || !setup.dataKeyConfigured) return json({ service: 'clawtask', ready: false, setup }, 503);
     const database = !!(await env.DB.prepare("SELECT name FROM sqlite_master WHERE name='tasks'").first());
-    return json({ service: 'clawtask', ready: ready && database }, ready && database ? 200 : 503);
+    return json({ service: 'clawtask', ready: database }, database ? 200 : 503);
   }
   const issue = secretIssue(env);
   if (issue) throw new Problem(issue, 503);

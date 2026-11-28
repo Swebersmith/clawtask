@@ -1,7 +1,7 @@
 import QRCode from 'qrcode';
 
 const $ = selector => document.querySelector(selector);
-const app = $('#app'), login = $('#login'), workspace = $('#workspace');
+const app = $('#app'), login = $('#login'), setup = $('#setup'), workspace = $('#workspace');
 const names = { overview:'概览', chat:'AI 对话', tasks:'任务管理', runs:'执行记录', wechat:'微信连接', settings:'设置' };
 const types = { reminder:'提醒', website:'网站监控', rss:'RSS 更新', github:'GitHub 发布', 'github-search':'GitHub 搜索', api:'API 条件', summary:'AI 资讯总结' };
 const states = { active:'启用', paused:'暂停', finished:'已完成', running:'运行中', queued:'排队中', failed:'失败', success:'成功', cancelled:'已取消', bound:'已连接', unbound:'未绑定', waiting:'待首次轮询', degraded:'轮询退避', expired:'登录失效', pending:'等待发送', sending:'发送中', accepted:'iLink 已接受', blocked:'等待恢复', unknown:'发送状态未知', none:'无推送' };
@@ -48,10 +48,63 @@ async function api(path, method = 'GET', data) {
   return value;
 }
 function showLogin(error = '') {
+  closeSetup();
   app.hidden = true; login.hidden = false;
   $('#login-message').textContent = error;
   $('#password').focus();
 }
+function clearGeneratedKey() {
+  const input = $('#setup-key-value');
+  input.value = ''; input.hidden = true;
+  $('#setup-copy').disabled = true;
+}
+function closeSetup() {
+  setup.hidden = true;
+  clearGeneratedKey();
+}
+function setupMessage(message = '') {
+  const target = $('#setup-message');
+  target.textContent = message;
+  target.hidden = !message;
+}
+function showSetup(state) {
+  app.hidden = true; login.hidden = true; setup.hidden = false;
+  $('#setup-password').hidden = state.passwordConfigured;
+  $('#setup-key').hidden = state.dataKeyConfigured;
+  if (state.dataKeyConfigured) clearGeneratedKey();
+  setupMessage();
+}
+async function readHealth() {
+  const response = await fetch('/api/health', { cache:'no-store' });
+  const state = await response.json();
+  if (state.service !== 'clawtask') throw new Error('暂时无法检查设置。');
+  return state;
+}
+async function showAccessPage(error, stillCurrent = () => true) {
+  if (error.status === 503) {
+    const state = await readHealth().catch(() => null);
+    if (!stillCurrent()) return;
+    if (state?.setup) { showSetup(state.setup); return; }
+  }
+  if (stillCurrent()) showLogin(error.status === 401 ? '' : error.message);
+}
+$('#setup-generate').onclick = () => {
+  const input = $('#setup-key-value');
+  input.value = Array.from(crypto.getRandomValues(new Uint8Array(32)), byte => byte.toString(16).padStart(2, '0')).join('');
+  input.hidden = false;
+  $('#setup-copy').disabled = false;
+};
+$('#setup-copy').onclick = async () => {
+  const input = $('#setup-key-value');
+  try { await navigator.clipboard.writeText(input.value); toast('已复制密钥'); }
+  catch { input.select(); setupMessage('请使用系统快捷键复制密钥。'); }
+};
+$('#setup-check').onclick = () => working($('#setup-check'), async () => {
+  const state = await readHealth();
+  if (state.ready) { showLogin(); return; }
+  if (state.setup) showSetup(state.setup);
+  setupMessage(state.setup ? '仍有机密待配置。请在 Cloudflare 保存并部署后重试。' : '数据库尚未就绪，请检查 D1 迁移。');
+});
 function setTheme(theme) {
   document.documentElement.dataset.theme = theme;
   localStorage.setItem('theme', theme);
@@ -68,7 +121,10 @@ $('#login-form').onsubmit = event => {
       await api('login','POST',{ password:$('#password').value });
       $('#password').value = '';
       await render();
-    } catch (error) { $('#login-message').textContent = error.message; }
+    } catch (error) {
+      if (error.status === 503) await showAccessPage(error);
+      else $('#login-message').textContent = error.message;
+    }
   });
 };
 
@@ -412,11 +468,12 @@ async function render() {
   } catch (error) {
     if (marker !== generation) return;
     if (error.status === 401 || error.status === 503 && app.hidden) {
-      showLogin(error.status === 503 ? error.message : ''); return;
+      await showAccessPage(error, () => marker === generation); return;
     }
     content.append(el('p','error',error.message));
   }
   if (marker !== generation) return;
+  closeSetup();
   login.hidden = true; app.hidden = false;
   $('#breadcrumb').textContent = names[current];
   for (const a of document.querySelectorAll('[data-page]')) a.setAttribute('aria-current',a.dataset.page===current?'page':'false');

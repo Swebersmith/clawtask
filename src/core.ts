@@ -132,9 +132,14 @@ export async function unseal<T>(env: Env, label: string, value: string): Promise
   const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: decode(iv), additionalData: bytes(label) }, key, decode(data));
   return JSON.parse(new TextDecoder().decode(plain));
 }
+export function secretStatus(env: Env) {
+  return { passwordConfigured: Boolean(env.ADMIN_PASSWORD), dataKeyConfigured: /^[0-9a-f]{64}$/i.test(env.DATA_KEY ?? '') };
+}
+
 export function secretIssue(env: Env) {
-  if (!env.ADMIN_PASSWORD) return '请在 Cloudflare 设置非空的 ADMIN_PASSWORD';
-  if (!/^[0-9a-f]{64}$/i.test(env.DATA_KEY ?? '')) return '请在 Cloudflare 设置由 64 个十六进制字符组成的 DATA_KEY';
+  const { passwordConfigured, dataKeyConfigured } = secretStatus(env);
+  if (!passwordConfigured) return '请在 Cloudflare 设置非空的 ADMIN_PASSWORD';
+  if (!dataKeyConfigured) return '请在 Cloudflare 设置由 64 个十六进制字符组成的 DATA_KEY';
   return null;
 }
 

@@ -25,14 +25,8 @@ Workers 托管 API 和统一的分钟 Cron Trigger，Static Assets 托管后台�
 ### 一键部署
 
 1. 点击上方按钮，连接 GitHub 和 Cloudflare。Worker 名称默认 `clawtask`。部署命令填 `npm run deploy`。如果平台已提供构建输出，仍使用该命令，它会处理迁移。
-2. 在 Worker **设置 → 变量和机密** 添加 `ADMIN_PASSWORD`（后台登录密码，不能为空）和 `DATA_KEY`（32 字节随机密钥，以 64 位十六进制输入）。将两项标为机密。`DATA_KEY` 用于加密微信凭证和自定义 API 密钥，登录时只需输入 `ADMIN_PASSWORD`。
-3. 打开 Worker 地址。先访问 `/api/health`，返回 `ready: true` 后使用管理员密码登录。
-
-可以用本地 Node 生成随机值，然后分别填写两个字段。
-
-```sh
-node -e "const {randomBytes}=require('node:crypto'); console.log(randomBytes(24).toString('base64url')); console.log(randomBytes(32).toString('hex'))"
-```
+2. 打开 Worker 地址。新实例会显示「首次设置」。页面提供 `DATA_KEY` 生成和复制按钮，并引导你到当前 Worker 的 **设置 → 变量和机密** 添加所需项目。部署流程不生成或上传这两项机密。
+3. 将 `ADMIN_PASSWORD` 设置为你要用的非空登录密码，将 `DATA_KEY` 设置为页面生成的 64 位十六进制密钥。迁移已有数据时使用原来的 `DATA_KEY`。在 Cloudflare 部署设置后，回到 ClawTask 点「检查设置」，然后用管理员密码登录。后续代码部署沿用 Worker 里已有的值。
 
 本项目使用 `cloudflare.config.ts`。若部署按钮界面暂时无法识别该配置格式，请先用 CLI 首发，再在 Worker 中连接 GitHub。
 
@@ -44,7 +38,7 @@ npx cf login
 npm run deploy
 ```
 
-部署脚本查找或创建名为 `clawtask-db` 的 D1 数据库，执行 `migrations/` 里的迁移，再部署 Worker。使用 `CLAWTASK_DATABASE_ID` 可固定现有库，使用 `CLAWTASK_DATABASE` 可修改建库名称。可执行 `npm run deploy -- --secrets-file /path/to/worker-secrets.json` 首次上传运行时机密。该 JSON 文件为 `{"ADMIN_PASSWORD":"…","DATA_KEY":"…"}`，请勿提交到仓库。用 Cloudflare 托管域名时需已启用账户的 `workers.dev` 子域名。若配置自定义域，在根区已接入 Cloudflare 的前提下设置 `CLAWTASK_DOMAIN` 后重新部署。不同实例需要不同 Worker 和数据库，分别配置 `CLAWTASK_WORKER`、`CLAWTASK_DATABASE`。
+部署脚本查找或创建名为 `clawtask-db` 的 D1 数据库，执行 `migrations/` 里的迁移，再部署 Worker。使用 `CLAWTASK_DATABASE_ID` 可固定现有库，使用 `CLAWTASK_DATABASE` 可修改建库名称。首次打开网页时按设置向导添加运行时机密。用 Cloudflare 托管域名时需已启用账户的 `workers.dev` 子域名。若配置自定义域，在根区已接入 Cloudflare 的前提下设置 `CLAWTASK_DOMAIN` 后重新部署。不同实例需要不同 Worker 和数据库，分别配置 `CLAWTASK_WORKER`、`CLAWTASK_DATABASE`。
 
 本地开发时先复制 `.dev.vars.example` 为 `.dev.vars` 并修改机密。在当前终端设置 `CLAWTASK_DATABASE_ID=00000000-0000-4000-8000-000000000001`，然后运行 `npx cf d1 migrations apply 00000000-0000-4000-8000-000000000001 --local` 和 `npm run dev`。PowerShell 可用 `$env:CLAWTASK_DATABASE_ID='00000000-0000-4000-8000-000000000001'` 设置。本地可配置兼容 AI API，或登录 Cloudflare 并设置 `CLAWTASK_REMOTE_AI=1` 使用远程 Workers AI。测试命令是 `npm run typecheck`、`npm test` 和 `npm run build`。
 
