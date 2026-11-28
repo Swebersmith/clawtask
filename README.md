@@ -50,11 +50,14 @@ npm run deploy
 
 ### Cloudflare Workers Builds
 
-在 Worker **设置 → 构建 → 连接** 选择 `Swebersmith/clawtask`，生产分支选 `main`，根目录为仓库根目录。构建命令填 `npm run typecheck && npm test`，部署命令填 `npm run deploy`。使用 Cloudflare 控制台为该 Worker 配置能更新 Worker 和迁移 D1 的构建令牌。构建环境可添加 `NODE_VERSION=24.22.0`，生产库已存在时建议添加 `CLAWTASK_DATABASE_ID`。若 GitHub App 使用选定的仓库访问范围，把此仓库加入 Cloudflare GitHub App。默认关闭预览部署，以免开发分支复用生产数据。
+在现有 Worker 的 **设置 → 构建 → 连接** 选择 `Swebersmith/clawtask`，生产分支选 `main`，根目录为 `/`。若 GitHub App 仅获准访问选定仓库，请把此仓库加到授权范围。
 
-更新代码后推送 `main`，在 Cloudflare Builds 确认构建和部署成功。默认命令会应用待处理迁移。生产迁移采用新增 SQL 文件的方式升级。自定义域和数据库标识也可配置在构建环境。应用 Secrets 保存在 Worker 设置中。不要用构建环境替换运行时 Secrets。
+- 构建命令为 `npm run typecheck && npm test && npm run build`。
+- 部署命令为 `npx cf deploy --prebuilt --no-provision`。
+- 构建变量 `NODE_VERSION` 填 `24.22.1`，`CLAWTASK_DATABASE_ID` 填现有生产 D1 数据库的 UUID。
+- 选择有权部署该 Worker 的现有构建令牌。关闭预览构建，以免开发分支使用生产数据库。
 
-如果用仅限 `clawtask` 的 Individual Workers Editor 令牌，先由管理员完成建库和迁移，并把实际数据库 UUID 添加为 `CLAWTASK_DATABASE_ID`。Cloudflare 构建命令填 `npm run typecheck && npm test && npm run build`，部署命令填 `npx cf deploy --prebuilt --no-provision`。采用此方式时，发布包含新迁移的版本前先由管理员应用迁移。
+推送 `main` 后，Cloudflare 会在检查和构建成功时发布新版本。运行时 Secrets 继续保存在 Worker 中。包含新数据库迁移的版本应先由管理员应用迁移，再推送生产分支。新的实例可用 `npm run deploy` 建库、应用迁移并完成首发。
 
 [Cloudflare GitHub 集成](https://developers.cloudflare.com/workers/ci-cd/builds/git-integration/github-integration/) · [Cloudflare CLI](https://developers.cloudflare.com/cf/) · [一键部署说明](https://developers.cloudflare.com/workers/platform/deploy-buttons/)
 
