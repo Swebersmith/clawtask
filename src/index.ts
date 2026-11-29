@@ -210,10 +210,10 @@ async function api(request: Request, env: Env, url: URL) {
         provider: data.provider ?? config.provider,
         model: data.model ?? config.model,
         baseUrl: data.baseUrl ?? config.baseUrl,
-        maxTokens: 128,
+        maxTokens: 512,
         temperature: 0
       }, config)
-      : { ...config, maxTokens: 128 };
+      : { ...config, maxTokens: 512 };
     const apiKey = str(data.modelKey, 4096) || undefined;
     const started = Date.now();
     let status: { ok: boolean; time: number; durationMs: number; provider: string; model: string; draft: boolean; error?: string };

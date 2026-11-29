@@ -10,9 +10,10 @@ export interface ModelOptions {
 function apiErrorHint(status: number, rawBody: string): string {
   let detail = '';
   try {
-    const parsed = dict(JSON.parse(rawBody));
+    const raw = JSON.parse(rawBody);
+    const parsed = dict(Array.isArray(raw) ? raw[0] : raw);
     const err = dict(parsed.error);
-    detail = str(err.message ?? parsed.message ?? parsed.detail, 180);
+    detail = str(err.message ?? parsed.message ?? parsed.detail, 220);
   } catch {
     detail = str(rawBody.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' '), 120);
   }
@@ -70,7 +71,9 @@ export async function listRemoteModels(env: Env, baseUrl: string, overrideKey?: 
   try { parsed = dict(JSON.parse(raw)); }
   catch { throw new Problem('模型列表响应不是有效的 JSON', 502); }
   const list = Array.isArray(parsed.data) ? parsed.data : Array.isArray(parsed.models) ? parsed.models : [];
-  const ids = list.map(item => str(typeof item === 'string' ? item : dict(item).id ?? dict(item).name, 160)).filter(Boolean);
+  const ids = list
+    .map(item => str(typeof item === 'string' ? item : dict(item).id ?? dict(item).name, 160).replace(/^models\//, ''))
+    .filter(Boolean);
   return [...new Set(ids)].sort((a, b) => a.localeCompare(b)).slice(0, 120);
 }
 

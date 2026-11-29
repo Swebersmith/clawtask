@@ -81,10 +81,10 @@ const providerPresets = [
     models: ['openai/gpt-4o-mini', 'google/gemini-2.0-flash-001', 'anthropic/claude-3.5-sonnet']
   },
   {
-    id: 'gemini', name: 'Google Gemini', tag: 'OpenAI 兼容', desc: 'Gemini 兼容端点',
+    id: 'gemini', name: 'Google Gemini', tag: 'OpenAI 兼容', desc: 'Gemini 3.5 / 3.8',
     provider: 'custom', baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
-    defaultModel: 'gemini-2.5-flash',
-    models: ['gemini-2.5-flash', 'gemini-2.0-flash']
+    defaultModel: 'gemini-3.5-flash',
+    models: ['gemini-3.5-flash', 'gemini-3.5-flash-lite', 'gemini-3.8-flash', 'gemini-4-neon']
   },
   {
     id: 'custom', name: '自定义兼容接口', tag: '任意服务', desc: '任何 OpenAI 格式 API',
