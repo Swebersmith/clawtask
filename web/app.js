@@ -117,6 +117,8 @@ let generation = 0;
 let toastTimer;
 let qrGeneration = 0;
 let cachedSettings = null;
+let liveQuota = null; // { usage, limits, resetAt, updatedAt }
+let quotaPollTimer = null;
 let pendingChatPrompt = '';
 const chatMessages = []; // { role, text, time, error?, tasks?, pendingDelete?, autoApprovedHosts? }
 const taskFilter = { query: '', status: 'all', type: 'all' };
@@ -130,6 +132,144 @@ const el = (tag, cls, text) => {
 };
 const date = ts => ts ? new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'short', timeZone: zone }).format(ts) : '—';
 const clockOnly = ts => ts ? new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', timeZone: zone }).format(ts) : '';
+const clockSec = ts => ts ? new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit', timeZone: zone }).format(ts) : '';
+
+function formatResetCountdown(resetAt) {
+  if (!resetAt) return 'UTC 00:00 重置';
+  const diff = Math.max(0, resetAt - Date.now());
+  const totalMin = Math.floor(diff / 60_000);
+  const hours = Math.floor(totalMin / 60);
+  const mins = totalMin % 60;
+  return `距重置 ${hours}h ${mins}m`;
+}
+
+function quotaTone(used, cap) {
+  if (!cap || used >= cap) return 'full';
+  if (used / cap >= 0.8) return 'warn';
+  return '';
+}
+
+function renderUsagePanelBody(container, quota) {
+  if (!container || !quota) return;
+  const usageGrid = el('div', 'usage-grid');
+  for (const [key, label] of [['ai', 'AI 调用'], ['run', '任务执行'], ['poll', '微信轮询']]) {
+    const box = el('div', 'usage-box');
+    const used = quota.usage?.[key] ?? 0;
+    const limit = quota.limits?.[key] ?? 0;
+    const cap = limit || 1;
+    const remain = Math.max(0, limit - used);
+    const pct = limit ? Math.min(100, Math.round((used / limit) * 100)) : 100;
+    const tone = quotaTone(used, limit);
+    const head = el('div', 'usage-head');
+    head.append(el('span', 'muted small', label), el('span', 'tile-count', used + ' / ' + limit));
+    const meter = Object.assign(el('progress', 'meter' + (tone ? ' ' + tone : '')), { value: Math.min(used, cap), max: cap });
+    const sub = el('div', 'sq-foot');
+    sub.append(el('span', '', '已用 ' + pct + '%'), el('span', '', limit ? '剩余 ' + remain + ' 次' : '已停用'));
+    box.append(head, meter, sub);
+    if (used >= limit) box.append(el('p', 'error small', '本日额度已用完或已禁用'));
+    usageGrid.append(box);
+  }
+  const promptTok = quota.usage?.prompt_tokens ?? 0;
+  const compTok = quota.usage?.completion_tokens ?? 0;
+  const usageFoot = el('div', 'usage-foot');
+  usageFoot.append(
+    el('span', 'muted small', formatResetCountdown(quota.resetAt) + '（UTC 00:00）· 同步于 ' + clockSec(quota.updatedAt || Date.now())),
+    el('span', 'muted small', `累计 Token：${promptTok + compTok}（输入 ${promptTok} / 输出 ${compTok}）`)
+  );
+  container.replaceChildren(usageGrid, usageFoot);
+}
+
+function updateLiveQuotaUI() {
+  const sq = $('#sidebar-quota');
+  const topPill = $('#top-quota');
+  const chatPill = $('#chat-quota');
+  const overviewBox = $('#overview-usage');
+  if (!liveQuota || app.hidden) {
+    if (sq) sq.hidden = true;
+    if (topPill) topPill.hidden = true;
+    return;
+  }
+  const aiUsed = liveQuota.usage?.ai ?? 0;
+  const aiLim = liveQuota.limits?.ai ?? 0;
+  const aiRemain = Math.max(0, aiLim - aiUsed);
+  const aiTone = quotaTone(aiUsed, aiLim);
+
+  // Topbar Pill
+  if (topPill) {
+    topPill.hidden = false;
+    topPill.className = 'quota-pill' + (aiTone ? ' ' + aiTone : '');
+    topPill.textContent = `⚡ AI ${aiUsed}/${aiLim} · 剩 ${aiRemain}`;
+    topPill.title = `今日 AI 调用 ${aiUsed}/${aiLim}，任务执行 ${liveQuota.usage?.run ?? 0}/${liveQuota.limits?.run ?? 0}，${formatResetCountdown(liveQuota.resetAt)}（点击调整上限）`;
+  }
+
+  // Chat Header Pill
+  if (chatPill) {
+    chatPill.className = 'tag ' + (aiTone === 'full' ? 'bad' : aiTone === 'warn' ? 'warn' : 'good');
+    chatPill.textContent = `⚡ 今日 AI：${aiUsed}/${aiLim}（剩 ${aiRemain}）`;
+  }
+
+  // Sidebar Live Quota Widget
+  if (sq) {
+    sq.hidden = false;
+    const head = el('div', 'sq-head');
+    const titleSpan = el('span');
+    titleSpan.append(el('span', 'live-dot'), document.createTextNode('今日实时额度'));
+    const refreshBtn = button('↻', () => refreshQuota(true), 'ghost');
+    refreshBtn.title = '立即刷新额度';
+    head.append(titleSpan, refreshBtn);
+
+    const rows = [];
+    for (const [key, label] of [['ai', 'AI 调用'], ['run', '任务执行'], ['poll', '微信轮询']]) {
+      const used = liveQuota.usage?.[key] ?? 0;
+      const limit = liveQuota.limits?.[key] ?? 0;
+      const cap = limit || 1;
+      const tone = quotaTone(used, limit);
+      const r = el('div', 'sq-row');
+      const top = el('div', 'sq-row-top');
+      top.append(el('span', '', label), el('strong', '', `${used}/${limit}`));
+      const bar = Object.assign(el('progress', 'meter' + (tone ? ' ' + tone : '')), { value: Math.min(used, cap), max: cap });
+      r.append(top, bar);
+      rows.push(r);
+    }
+    const foot = el('div', 'sq-foot');
+    foot.append(el('span', '', formatResetCountdown(liveQuota.resetAt)), anchor('调整 →', '#settings'));
+    sq.replaceChildren(head, ...rows, foot);
+  }
+
+  // Overview Panel live in-place update
+  if (overviewBox) renderUsagePanelBody(overviewBox, liveQuota);
+}
+
+function applyQuota(quota) {
+  if (!quota || !quota.limits) return;
+  liveQuota = {
+    usage: quota.usage || {},
+    limits: quota.limits,
+    resetAt: quota.resetAt,
+    updatedAt: quota.updatedAt || Date.now()
+  };
+  updateLiveQuotaUI();
+}
+
+async function refreshQuota(showFeedback = false) {
+  if (app.hidden) return;
+  try {
+    const q = await api('usage');
+    applyQuota(q);
+    if (showFeedback) toast('已刷新今日额度');
+  } catch { /* ignore transient background poll errors */ }
+}
+
+function startQuotaPolling() {
+  if (quotaPollTimer) return;
+  quotaPollTimer = setInterval(() => {
+    if (!app.hidden && document.visibilityState === 'visible') void refreshQuota(false);
+  }, 30_000);
+}
+
+function stopQuotaPolling() {
+  if (quotaPollTimer) { clearInterval(quotaPollTimer); quotaPollTimer = null; }
+}
 const tagTone = state => ['active', 'success', 'bound', 'accepted'].includes(state) ? 'good'
   : ['failed', 'expired', 'blocked', 'degraded'].includes(state) ? 'bad'
   : ['paused', 'waiting', 'queued', 'pending', 'unknown'].includes(state) ? 'warn' : '';
@@ -368,7 +508,9 @@ function renderRichMessage(rawText) {
 /* Auth & Setup Flow */
 function showLogin(error = '') {
   closeSetup();
+  stopQuotaPolling();
   app.hidden = true; login.hidden = false;
+  updateLiveQuotaUI();
   $('#login-message').textContent = error;
   $('#password').focus();
 }
@@ -433,6 +575,9 @@ $('#logout').onclick = () => working($('#logout'), async () => {
   await api('logout', 'POST');
   chatMessages.length = 0;
   cachedSettings = null;
+  liveQuota = null;
+  stopQuotaPolling();
+  updateLiveQuotaUI();
   showLogin();
 });
 $('#login-form').onsubmit = event => {
@@ -701,29 +846,16 @@ async function overview(target) {
   }
   target.append(cards);
 
-  // Usage Meters
+  // Usage Meters (Live Updatable)
   const usageWrap = el('div');
-  const usageGrid = el('div', 'usage-grid');
-  for (const [key, label] of [['run', '任务执行'], ['ai', 'AI 调用'], ['poll', '微信轮询']]) {
-    const box = el('div', 'usage-box');
-    const used = data.usage[key] ?? 0, cap = data.limits[key] || 1;
-    const ratio = used / cap;
-    const head = el('div', 'usage-head');
-    head.append(el('span', 'muted small', label), el('span', 'tile-count', used + ' / ' + data.limits[key]));
-    const meter = Object.assign(el('progress', 'meter' + (ratio >= 1 ? ' full' : ratio >= 0.8 ? ' warn' : '')), { value: Math.min(used, cap), max: cap });
-    box.append(head, meter);
-    if (used >= data.limits[key]) box.append(el('p', 'error small', '本日额度已用完或停用'));
-    usageGrid.append(box);
-  }
-  const usageFoot = el('div', 'usage-foot');
-  usageFoot.append(
-    el('span', 'muted small', '每日 UTC 00:00 重置'),
-    el('span', 'muted small', '累计 Token：' + (data.usage.prompt_tokens ?? 0) + ' 输入 / ' + (data.usage.completion_tokens ?? 0) + ' 输出')
-  );
-  usageWrap.append(usageGrid, usageFoot);
+  usageWrap.id = 'overview-usage';
+  applyQuota({ usage: data.usage, limits: data.limits, resetAt: data.resetAt, updatedAt: data.updatedAt });
+  renderUsagePanelBody(usageWrap, liveQuota);
+  const usageHeadActions = el('div', 'row');
+  usageHeadActions.append(button('↻ 刷新', () => refreshQuota(true), 'sm'), anchor('调整上限 →', '#settings', 'btn-link sm'));
 
   target.append(
-    panel('每日应用额度', usageWrap, anchor('调整上限 →', '#settings', 'btn-link sm')),
+    panel('每日应用额度（每 30 秒自动刷新）', usageWrap, usageHeadActions),
     panel('即将执行', taskList(active.sort((a, b) => a.next_at - b.next_at).slice(0, 5), false), anchor('全部任务 →', '#tasks', 'btn-link sm')),
     panel('最近执行记录', runList(data.runs, false), anchor('全部记录 →', '#runs', 'btn-link sm'))
   );
@@ -734,11 +866,14 @@ function conversation(target) {
   header(target, 'AI 对话', '用自然语言创建、修改、查询或执行任意定时任务，支持连续多轮追问');
   const panelNode = el('section', 'panel chat-panel');
   const chatHead = el('div', 'chat-head');
+  const chatLeft = el('div', 'row');
+  const chatQuotaPill = el('span', 'tag');
+  chatQuotaPill.id = 'chat-quota';
+  chatLeft.append(el('span', 'badge-pill', '✦ 多轮对话'), chatQuotaPill, el('span', 'muted small', 'Enter 发送 · Shift+Enter 换行'));
   chatHead.append(
-    el('div', 'row', undefined),
+    chatLeft,
     button('清空对话', () => { chatMessages.length = 0; display(); toast('已清空当前会话'); }, 'sm ghost')
   );
-  chatHead.firstChild.append(el('span', 'badge-pill', '✦ 多轮对话'), el('span', 'muted small', '按 Enter 发送，Shift + Enter 换行'));
 
   const box = el('div', 'chatbox');
   let loading = false;
@@ -861,6 +996,7 @@ function conversation(target) {
     display();
     try {
       const res = await api('chat', 'POST', { message: clean, history: historyPayload });
+      if (res.quota) applyQuota(res.quota);
       chatMessages.push({
         role: 'assistant',
         text: res.reply,
@@ -870,6 +1006,7 @@ function conversation(target) {
         autoApprovedHosts: res.autoApprovedHosts
       });
     } catch (error) {
+      void refreshQuota(false);
       chatMessages.push({ role: 'assistant', text: '❌ ' + error.message, time: Date.now(), error: true });
     } finally {
       loading = false;
@@ -1562,11 +1699,13 @@ async function settingsPage(target) {
     };
     try {
       const res = await api('model/test', 'POST', payload);
+      if (res.quota) applyQuota(res.quota);
       lastTestOk = true;
       renderDiag(res);
       syncApiUi();
       toast('连接与结构化输出测试通过（' + res.durationMs + ' ms）');
     } catch (err) {
+      if (err.payload?.quota) applyQuota(err.payload.quota);
       lastTestOk = false;
       renderDiag(err.payload || { ok: false, error: err.message });
       syncApiUi();
@@ -1855,7 +1994,16 @@ async function render() {
     a.setAttribute('aria-current', a.dataset.page === current ? 'page' : 'false');
   }
   workspace.replaceChildren(...content.childNodes);
+  startQuotaPolling();
+  if (current === 'overview') updateLiveQuotaUI();
+  else {
+    updateLiveQuotaUI();
+    void refreshQuota(false);
+  }
 }
 
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && !app.hidden) void refreshQuota(false);
+});
 window.addEventListener('hashchange', render);
 void render();

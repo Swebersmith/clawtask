@@ -56,6 +56,19 @@ async function maybeApproveTaskHosts(env: Env, config: Settings, payload: Record
   return updated;
 }
 
+async function readQuota(db: D1Database, config: Settings) {
+  const today = day();
+  const rows = (await db.prepare("SELECT kind,count FROM usage WHERE day=? AND kind NOT LIKE 'login:%'").bind(today).all<{ kind: string; count: number }>()).results;
+  const resetAt = Date.parse(today + 'T00:00:00Z') + 86_400_000;
+  return {
+    day: today,
+    usage: Object.fromEntries(rows.map(row => [row.kind, row.count])),
+    limits: { ai: config.calls, run: config.runs, poll: config.polls },
+    resetAt,
+    updatedAt: Date.now()
+  };
+}
+
 async function testWeChat(env: Env) {
   if (!await reserve(env.DB, 'wechat_test', 15)) throw new Problem('今日测试消息次数已用完', 429);
   return wechatCall(env, 'test', {});
@@ -87,16 +100,18 @@ async function api(request: Request, env: Env, url: URL) {
     return wechatCall(env, path.slice('/api/wechat/'.length), await body(request));
   }
   const config = await settings(env.DB);
+  if (path === '/api/usage' && method === 'GET') {
+    return json(await readQuota(env.DB, config));
+  }
   if (path === '/api/overview' && method === 'GET') {
-    const [usage, wx, upcoming, runs, modelStatus] = await Promise.all([
-      env.DB.prepare("SELECT kind,count FROM usage WHERE day=? AND kind NOT LIKE 'login:%'").bind(day()).all<{kind:string;count:number}>(),
+    const [quota, wx, upcoming, runs, modelStatus] = await Promise.all([
+      readQuota(env.DB, config),
       wechatCall(env, 'status').then(res => res.json()),
       tasks(env.DB), history(env.DB, undefined, 5),
       env.DB.prepare("SELECT value FROM settings WHERE key='model_health'").first<string>('value')
     ]);
-    return json({ usage: Object.fromEntries(usage.results.map(row => [row.kind, row.count])), wx, timezone: config.timezone,
-      model: config.model, modelStatus: modelStatus ? JSON.parse(modelStatus) : null, upcoming, runs,
-      limits: { ai: config.calls, run: config.runs, poll: config.polls } });
+    return json({ usage: quota.usage, limits: quota.limits, resetAt: quota.resetAt, updatedAt: quota.updatedAt, wx, timezone: config.timezone,
+      model: config.model, modelStatus: modelStatus ? JSON.parse(modelStatus) : null, upcoming, runs });
   }
   if (path === '/api/tasks' && method === 'GET') return json(await tasks(env.DB));
   if (path === '/api/tasks/parse' && method === 'POST') {
@@ -139,13 +154,14 @@ async function api(request: Request, env: Env, url: URL) {
         return { role: entry.role === 'assistant' ? 'assistant' as const : 'user' as const, text: str(entry.text, 500) };
       }).filter(item => item.text)
       : [];
-    return json(await chatRich(env, config, 'web', str(data.message, 2001), {
+    const result = await chatRich(env, config, 'web', str(data.message, 2001), {
       history: chatHistory,
       sendTest: async () => {
         const response = await testWeChat(env);
         if (!response.ok) throw new Problem(str((await response.json<{error?: string}>()).error) || '微信测试消息发送失败', response.status);
       }
-    }));
+    });
+    return json({ ...result, quota: await readQuota(env.DB, config) });
   }
   if (path === '/api/settings' && method === 'GET') {
     const [keysResult, modelStatus] = await Promise.all([
@@ -220,7 +236,7 @@ async function api(request: Request, env: Env, url: URL) {
     if (!hasDraft || matchesSaved) {
       await env.DB.prepare("INSERT INTO settings VALUES('model_health',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").bind(JSON.stringify(status)).run();
     }
-    return json(status, status.ok ? 200 : 502);
+    return json({ ...status, quota: await readQuota(env.DB, config) }, status.ok ? 200 : 502);
   }
   if (path === '/api/search/test' && method === 'POST') {
     const data = await body(request).catch(() => ({} as Record<string, unknown>));
