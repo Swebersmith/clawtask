@@ -2,10 +2,11 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
-import { definition, engineeringFeed, newsFeed, nextRun, publicUrl, remote, reserve, seal, secretIssue, secretStatus, settings, societyFeed, unseal } from '../src/core.ts';
+import { definition, describeSchedule, editSettings, engineeringFeed, newsFeed, nextRun, normalizeHost, publicUrl, remote, reserve, seal, secretIssue, secretStatus, settings, societyFeed, unseal } from '../src/core.ts';
 import type { Env } from '../src/core.ts';
 import { changeTask, confirm, history, proposeDeletion, runMessages, saveTask, tasks, tick } from '../src/tasks.ts';
-import { chat } from '../src/chat.ts';
+import { chat, chatRich, parseTaskDraft } from '../src/chat.ts';
+import { listRemoteModels, model } from '../src/model.ts';
 import { execute, feed } from '../src/tools.ts';
 
 function environment() {
@@ -215,4 +216,109 @@ test('API condition triggers once until a subsequent threshold crossing', async 
     assert.deepEqual([first.notify,second.notify,third.notify],[false,true,false]);
   } finally { globalThis.fetch = original; }
   assert.equal(feed('<feed><entry><title>A</title><link href="https://example.com.cn/a" /></entry></feed>', new URL('https://example.com.cn/feed'))[0].url, 'https://example.com.cn/a');
+});
+
+test('ai custom task type executes arbitrary prompt and formats localized result', async () => {
+  const { env } = environment(), cfg = await settings(env.DB);
+  env.AI = { run: async () => ({ response: '• Break a leg：祝你好运！\n• Piece of cake：小菜一碟。' }) } as unknown as Ai;
+  const def = definition({
+    title: '每日英语学习',
+    type: 'ai',
+    schedule: { type: 'cron', expression: '30 8 * * *' },
+    params: { text: '给我 2 个实用英语习语' }
+  }, cfg);
+  assert.equal(describeSchedule(def.schedule), '每天 08:30');
+  const res = await execute(env, cfg, def, null);
+  assert.equal(res.notify, true);
+  assert.match(res.text, /Break a leg/);
+  assert.match(res.text, /生成时间/);
+});
+
+test('natural language chat supports relative delayMinutes, batch creation, history, and prompt host auto-approval', async () => {
+  const { env } = environment(), cfg = await settings(env.DB);
+  let seenHistory: unknown = null;
+  env.AI = {
+    run: async (_name: string, payload: any) => {
+      const parsed = JSON.parse(payload.messages[1].content);
+      seenHistory = parsed.conversationHistory;
+      return {
+        response: {
+          action: 'create',
+          tasks: [
+            { title: '喝水提醒', type: 'reminder', schedule: { type: 'once', delayMinutes: 15 }, params: { text: '休息喝水' } },
+            { title: '官网状态监控', type: 'website', schedule: { type: 'interval', minutes: 10 }, params: { urls: ['https://status.example.org/health'] } }
+          ]
+        }
+      };
+    }
+  } as unknown as Ai;
+  const result = await chatRich(env, cfg, 'web', '15分钟后提醒我喝水，同时每10分钟监控 https://status.example.org/health', {
+    history: [{ role: 'user', text: '我想建两个任务' }, { role: 'assistant', text: '请告诉我具体内容和时间' }]
+  });
+  assert.equal(Array.isArray(seenHistory) && seenHistory.length, 2);
+  assert.equal(result.action, 'create');
+  assert.equal(result.tasks?.length, 2);
+  assert.deepEqual(result.autoApprovedHosts, ['status.example.org']);
+  assert.match(result.reply, /已批量创建 2 个定时任务/);
+  assert.match(result.reply, /status\.example\.org/);
+  const saved = await tasks(env.DB);
+  assert.equal(saved.length, 2);
+  const updatedCfg = await settings(env.DB);
+  assert.ok(updatedCfg.hosts.includes('status.example.org'));
+});
+
+test('chat does not auto-approve hosts that were not typed by the user in prompt', async () => {
+  const { env } = environment(), cfg = await settings(env.DB);
+  env.AI = {
+    run: async () => ({
+      response: {
+        action: 'create',
+        task: { title: '未授权站点', type: 'website', schedule: { type: 'interval', minutes: 15 }, params: { urls: ['https://untrusted.example.org/'] } }
+      }
+    })
+  } as unknown as Ai;
+  await assert.rejects(chat(env, cfg, 'web', '帮我监控某个站点'), /批准/);
+});
+
+test('normalizeHost extracts hostnames from URLs, model lists remote models and falls back when response_format is rejected', async () => {
+  const { env } = environment(), cfg = await settings(env.DB);
+  assert.equal(normalizeHost('https://News.Example.org/rss.xml'), 'news.example.org');
+  const edited = editSettings({ hosts: ['https://blog.example.org/feed'] }, cfg);
+  assert.deepEqual(edited.hosts, ['blog.example.org']);
+
+  const original = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = async (input, init) => {
+    const href = String(input);
+    if (href.endsWith('/models')) {
+      return Response.json({ data: [{ id: 'gpt-4o-mini' }, { id: 'deepseek-chat' }] });
+    }
+    calls++;
+    const bodyObj = JSON.parse(String(init?.body || '{}'));
+    if (bodyObj.response_format) return Response.json({ error: { message: 'response_format json_object unsupported' } }, { status: 400 });
+    return Response.json({ choices: [{ message: { content: '以下是结果：\n```json\n{"ok":true}\n```' } }] });
+  };
+  try {
+    const models = await listRemoteModels(env, 'https://api.example.org/v1', 'sk-test');
+    assert.deepEqual(models, ['deepseek-chat', 'gpt-4o-mini']);
+    const customCfg = { ...cfg, provider: 'custom' as const, baseUrl: 'https://api.example.org/v1', model: 'deepseek-chat' };
+    const out = await model(env, customCfg, 'return json', 'test', true, { apiKey: 'sk-test' });
+    assert.deepEqual(out, { ok: true });
+    assert.equal(calls, 2);
+  } finally { globalThis.fetch = original; }
+});
+
+test('parseTaskDraft parses natural language into structured task preview and detects unapproved hosts', async () => {
+  const { env } = environment(), cfg = await settings(env.DB);
+  env.AI = {
+    run: async () => ({
+      response: {
+        ok: true,
+        task: { title: 'RSS 监控', type: 'rss', schedule: { type: 'interval', minutes: 30 }, params: { urls: ['https://feeds.example.org/tech.xml'] } }
+      }
+    })
+  } as unknown as Ai;
+  const draft = await parseTaskDraft(env, cfg, '每30分钟监控 https://feeds.example.org/tech.xml');
+  assert.equal(draft.ok, true);
+  assert.deepEqual(draft.unapprovedHosts, ['feeds.example.org']);
 });

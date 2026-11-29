@@ -77,12 +77,25 @@ export function publicUrl(input: unknown): URL {
   } catch { throw new Problem('需要使用公开域名的 HTTPS 地址，且不得包含凭证、片段或自定义端口'); }
 }
 
-const builtin = new Set(['api.github.com', 'www.theverge.com', 'venturebeat.com', 'techcrunch.com']);
+export const builtinHosts = ['api.github.com', 'www.theverge.com', 'venturebeat.com', 'techcrunch.com'] as const;
+const builtin = new Set<string>(builtinHosts);
 const builtinFeeds = new Set([societyFeed, engineeringFeed]);
+export function isUrlAllowed(url: URL, config: Settings) {
+  return builtin.has(url.hostname) || builtinFeeds.has(url.href) || config.hosts.includes(url.hostname);
+}
 export function allowedUrl(value: unknown, config: Settings) {
   const url = publicUrl(value);
-  if (!builtin.has(url.hostname) && !builtinFeeds.has(url.href) && !config.hosts.includes(url.hostname)) throw new Problem('请先在设置中批准该域名：' + url.hostname);
+  if (!isUrlAllowed(url, config)) throw new Problem('请先在设置中批准该域名：' + url.hostname);
   return url;
+}
+
+export function normalizeHost(input: unknown): string {
+  const raw = str(input, 2000);
+  if (!raw) throw new Problem('请填写完整域名');
+  const candidate = /^https?:\/\//i.test(raw) ? raw : 'https://' + raw.replace(/^\/+/, '');
+  const url = publicUrl(candidate);
+  if (!/^https?:\/\//i.test(raw) && !/^[\w.-]+(?:\/.*)?$/.test(raw)) throw new Problem('请填写完整域名');
+  return url.hostname.toLowerCase();
 }
 
 export function editSettings(input: unknown, old: Settings): Settings {
@@ -98,15 +111,12 @@ export function editSettings(input: unknown, old: Settings): Settings {
   if (result.provider === 'custom') publicUrl(result.baseUrl);
   if (result.searchUrl) publicUrl(result.searchUrl);
   if (!Array.isArray(result.hosts) || result.hosts.length > 30) throw new Problem('最多批准 30 个域名');
-  result.hosts = [...new Set(result.hosts.map(host => {
-    if (typeof host !== 'string' || !/^[\w.-]+$/.test(host)) throw new Problem('请填写完整域名');
-    return publicUrl('https://' + host).hostname;
-  }))];
+  result.hosts = [...new Set(result.hosts.map(host => normalizeHost(host)))];
   if (typeof result.memory !== 'boolean' || typeof result.poll !== 'boolean') throw new Problem('无效的开关配置');
   result.system = str(result.system, 1200);
   result.temperature = typeof result.temperature === 'number' && result.temperature >= 0 && result.temperature <= 2 ? result.temperature : old.temperature;
   for (const [name, lower, upper] of [
-    ['runs', 0, 240], ['calls', 0, 100], ['polls', 0, 1440], ['maxTokens', 128, 1200], ['contextHours', 0, 720]
+    ['runs', 0, 240], ['calls', 0, 200], ['polls', 0, 1440], ['maxTokens', 128, 4096], ['contextHours', 0, 720]
   ] as const) result[name] = int(result[name], lower, upper, old[name]);
   return result;
 }
@@ -197,13 +207,51 @@ export async function remote(url: URL, init: RequestInit = {}, ms = 6_000) {
 }
 
 export interface Schedule { type: 'once' | 'interval' | 'cron'; at?: number; minutes?: number; expression?: string; timezone: string }
+export const taskTypes = ['reminder', 'ai', 'website', 'rss', 'github', 'github-search', 'api', 'summary'] as const;
+export type TaskType = typeof taskTypes[number];
+export const taskTypeLabels: Record<TaskType, string> = {
+  reminder: '定时提醒',
+  ai: 'AI 智能任务',
+  summary: 'AI 资讯总结',
+  website: '网站监控',
+  rss: 'RSS 订阅',
+  github: 'GitHub 发布',
+  'github-search': 'GitHub 搜索',
+  api: 'API 条件监控'
+};
 export interface Definition {
   title: string;
-  type: 'reminder' | 'website' | 'rss' | 'github' | 'github-search' | 'api' | 'summary';
+  type: TaskType;
   schedule: Schedule;
   params: { text: string; reminder?: string; urls: string[]; repo: string; query: string; path: string; operator: string; value: string };
   notify: boolean;
   retries: number;
+}
+
+export function formatLocalTime(ts: number | null | undefined, tz: string) {
+  if (!ts) return '无';
+  return new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short', timeZone: tz }).format(ts);
+}
+
+const weekdayLabels: Record<string, string> = { '0': '周日', '7': '周日', '1': '周一', '2': '周二', '3': '周三', '4': '周四', '5': '周五', '6': '周六' };
+export function describeSchedule(s: Schedule): string {
+  if (s.type === 'once') return '单次 · ' + formatLocalTime(s.at, s.timezone);
+  if (s.type === 'interval') {
+    const m = s.minutes ?? 30;
+    if (m % 1440 === 0) return '每 ' + (m / 1440) + ' 天';
+    if (m % 60 === 0) return '每 ' + (m / 60) + ' 小时';
+    return '每 ' + m + ' 分钟';
+  }
+  const parts = (s.expression ?? '').trim().split(/\s+/);
+  if (parts.length === 5 && /^\d+$/.test(parts[0]) && /^\d+$/.test(parts[1])) {
+    const clock = parts[1].padStart(2, '0') + ':' + parts[0].padStart(2, '0');
+    if (parts[2] === '*' && parts[3] === '*' && parts[4] === '*') return '每天 ' + clock;
+    if (parts[2] === '*' && parts[3] === '*' && parts[4] === '1-5') return '每个工作日 ' + clock;
+    if (parts[2] === '*' && parts[3] === '*' && (parts[4] === '0,6' || parts[4] === '6,0')) return '每周末 ' + clock;
+    if (parts[2] === '*' && parts[3] === '*' && weekdayLabels[parts[4]]) return '每' + weekdayLabels[parts[4]] + ' ' + clock;
+    if (/^\d+$/.test(parts[2]) && parts[3] === '*' && parts[4] === '*') return '每月 ' + parts[2] + ' 日 ' + clock;
+  }
+  return 'Cron · ' + (s.expression ?? '');
 }
 
 export function nextRun(s: Schedule, after: number): number | null {
@@ -216,14 +264,19 @@ export function nextRun(s: Schedule, after: number): number | null {
 export function definition(input: unknown, config: Settings): Definition {
   const raw = dict(input), schedule = dict(raw.schedule), params = dict(raw.params);
   const title = str(raw.title, 100);
-  const type = raw.type as Definition['type'];
-  if (!title || !['reminder','website','rss','github','github-search','api','summary'].includes(type)) throw new Problem('请提供任务名称和受支持的任务类型');
+  const type = raw.type as TaskType;
+  if (!title || !(taskTypes as readonly string[]).includes(type)) throw new Problem('请提供任务名称和受支持的任务类型');
   const tz = schedule.timezone ? timezone(schedule.timezone) : config.timezone;
   const s: Schedule = { type: schedule.type as Schedule['type'], timezone: tz };
   if (s.type === 'once') {
-    const at = schedule.at;
-    s.at = typeof at === 'number' ? at : /(?:Z|[+-]\d\d:\d\d)$/i.test(str(at)) ? Date.parse(str(at)) : NaN;
-    if (!Number.isFinite(s.at) || s.at < 0 || s.at > 4_102_444_800_000) throw new Problem('单次时间必须包含时区偏移');
+    const delay = typeof schedule.delayMinutes === 'number' ? schedule.delayMinutes : typeof schedule.inMinutes === 'number' ? schedule.inMinutes : NaN;
+    if (Number.isFinite(delay) && delay >= 1 && delay <= 525600) {
+      s.at = Date.now() + Math.round(delay) * minute;
+    } else {
+      const at = schedule.at;
+      s.at = typeof at === 'number' ? at : /(?:Z|[+-]\d\d:\d\d)$/i.test(str(at)) ? Date.parse(str(at)) : NaN;
+      if (!Number.isFinite(s.at) || s.at < 0 || s.at > 4_102_444_800_000) throw new Problem('单次时间必须包含时区偏移');
+    }
   } else if (s.type === 'interval') {
     s.minutes = int(schedule.minutes, 5, 525600, 0);
     if (!s.minutes) throw new Problem('时间间隔至少 5 分钟');
@@ -233,11 +286,13 @@ export function definition(input: unknown, config: Settings): Definition {
     nextRun(s, Date.now());
   } else throw new Problem('未知时间计划');
   const p = {
-    text: str(params.text, 800), reminder: type === 'summary' ? str(params.reminder, 800) : '',
+    text: str(params.text, type === 'ai' ? 1600 : 800),
+    reminder: type === 'summary' ? str(params.reminder, 800) : '',
     urls: Array.isArray(params.urls) ? params.urls.slice(0, 3).map(url => allowedUrl(url, config).href) : [],
     repo: str(params.repo, 150), query: str(params.query, 200), path: str(params.path, 160),
     operator: str(params.operator, 20) || 'change', value: str(params.value, 200)
   };
+  if (type === 'ai' && !p.text) p.text = p.query || title;
   if (['website','rss','api'].includes(type) && !p.urls.length) throw new Problem('该任务需要来源地址');
   if (type === 'github' && !/^[\w.-]+\/[\w.-]+$/.test(p.repo)) throw new Problem('请输入 owner/repo');
   if (!['change','eq','ne','gt','gte','lt','lte'].includes(p.operator)) throw new Problem('条件运算符无效');

@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
-  <title>ClawTask</title>
+  <title>ClawTask · AI 定时任务助手</title>
   <link rel="icon" href="/icon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/web/style.css">
   <script type="module" src="/web/app.js"></script>
@@ -12,53 +12,83 @@
 <body>
   <main id="setup" class="login" hidden aria-labelledby="setup-title">
     <section class="login-card setup-card">
-      <a class="brand" href="#"><img src="/icon.svg" alt="" width="34" height="34">ClawTask</a>
-      <h1 id="setup-title">首次设置</h1>
-      <p>在 Cloudflare 控制台打开当前 Worker，进入「设置 → 变量和机密」，将以下缺少的项目添加为「机密」并部署。</p>
+      <div class="brand-wrap">
+        <a class="brand" href="#"><img src="/icon.svg" alt="" width="36" height="36"><span>ClawTask</span></a>
+        <span class="badge-pill">初始化向导</span>
+      </div>
+      <div>
+        <h1 id="setup-title">首次安全配置</h1>
+        <p class="muted subtitle">在 Cloudflare 控制台打开当前 Worker，进入「设置 → 变量和机密」，添加以下缺少的机密并重新部署。</p>
+      </div>
       <div id="setup-password" class="setup-item">
-        <h2><code>ADMIN_PASSWORD</code></h2>
-        <p>填入你要用来登录后台的密码。</p>
+        <div class="setup-head"><code>ADMIN_PASSWORD</code><span class="tag bad">必需</span></div>
+        <p>设置你登录管理后台的管理员密码（建议 10 位以上字母与数字组合）。</p>
       </div>
       <div id="setup-key" class="setup-item">
-        <h2><code>DATA_KEY</code></h2>
-        <p>用于加密微信和 API 凭证。新实例可生成密钥。迁移已有数据时，请填入原密钥。</p>
+        <div class="setup-head"><code>DATA_KEY</code><span class="tag bad">必需</span></div>
+        <p>用于 AES-GCM 加密微信凭据与模型 API Key。新实例可直接生成；迁移旧库请填入原 64 位十六进制密钥。</p>
         <div class="row">
-          <button type="button" id="setup-generate">生成密钥</button>
+          <button type="button" id="setup-generate">生成 64 位随机密钥</button>
           <button type="button" id="setup-copy" disabled>复制密钥</button>
         </div>
         <input id="setup-key-value" type="text" aria-label="生成的数据密钥" readonly hidden>
       </div>
       <div class="row setup-actions">
-        <a href="https://dash.cloudflare.com/?to=/:account/workers-and-pages" target="_blank" rel="noopener noreferrer">打开 Cloudflare 控制台</a>
-        <button type="button" class="primary" id="setup-check">检查设置</button>
+        <a class="btn-link" href="https://dash.cloudflare.com/?to=/:account/workers-and-pages" target="_blank" rel="noopener noreferrer">打开 Cloudflare 控制台 ↗</a>
+        <button type="button" class="primary" id="setup-check">检查配置状态</button>
       </div>
-      <p id="setup-message" class="error" role="status" hidden></p>
+      <p id="setup-message" class="notice error" role="status" hidden></p>
     </section>
   </main>
+
   <main id="login" class="login" hidden>
     <form id="login-form" class="login-card">
-      <a class="brand" href="#"><img src="/icon.svg" alt="" width="34" height="34">ClawTask</a>
-      <h1>登录管理后台</h1>
-      <label>管理员密码<input id="password" type="password" autocomplete="current-password" required></label>
-      <button class="primary">登录</button>
+      <div class="brand-wrap">
+        <a class="brand" href="#"><img src="/icon.svg" alt="" width="36" height="36"><span>ClawTask</span></a>
+        <span class="badge-pill">AI 任务控制台</span>
+      </div>
+      <div>
+        <h1>欢迎回来</h1>
+        <p class="muted subtitle">输入管理员密码以管理你的定时任务、AI 模型与微信推送。</p>
+      </div>
+      <label>管理员密码<input id="password" type="password" autocomplete="current-password" placeholder="请输入管理员密码" required></label>
+      <button class="primary full-btn">进入工作台</button>
       <p class="error" id="login-message" role="alert"></p>
     </form>
   </main>
+
   <div id="app" hidden>
     <aside class="sidebar">
-      <a class="brand" href="#overview"><img src="/icon.svg" alt="" width="32" height="32">ClawTask</a>
+      <a class="brand" href="#overview">
+        <img src="/icon.svg" alt="" width="32" height="32">
+        <div class="brand-text">
+          <span>ClawTask</span>
+          <small>AI 任务助手</small>
+        </div>
+      </a>
       <nav aria-label="主导航">
-        <a href="#overview" data-page="overview"><span aria-hidden="true">⌂</span>概览</a>
-        <a href="#chat" data-page="chat"><span aria-hidden="true">◇</span>AI 对话</a>
-        <a href="#tasks" data-page="tasks"><span aria-hidden="true">☷</span>任务管理</a>
-        <a href="#runs" data-page="runs"><span aria-hidden="true">◷</span>执行记录</a>
-        <a href="#wechat" data-page="wechat"><span aria-hidden="true">◎</span>微信连接</a>
-        <a href="#settings" data-page="settings"><span aria-hidden="true">⚙</span>设置</a>
+        <a href="#overview" data-page="overview"><span class="nav-icon" aria-hidden="true">⌂</span><span>概览</span></a>
+        <a href="#chat" data-page="chat"><span class="nav-icon" aria-hidden="true">✦</span><span>AI 对话</span></a>
+        <a href="#tasks" data-page="tasks"><span class="nav-icon" aria-hidden="true">☷</span><span>任务管理</span></a>
+        <a href="#runs" data-page="runs"><span class="nav-icon" aria-hidden="true">◷</span><span>执行记录</span></a>
+        <a href="#wechat" data-page="wechat"><span class="nav-icon" aria-hidden="true">◎</span><span>微信连接</span></a>
+        <a href="#settings" data-page="settings"><span class="nav-icon" aria-hidden="true">⚙</span><span>模型与设置</span></a>
       </nav>
-      <div class="sidebar-foot"><button id="theme" class="ghost" type="button">深色模式</button><button id="logout" class="ghost" type="button">退出</button></div>
+      <div class="sidebar-foot">
+        <button id="theme" class="ghost" type="button">深色模式</button>
+        <button id="logout" class="ghost" type="button">退出</button>
+      </div>
     </aside>
     <main class="main">
-      <header class="top"><span id="breadcrumb">工作台</span><span id="zone"></span></header>
+      <header class="top">
+        <div class="top-left">
+          <span id="breadcrumb" class="crumb">概览</span>
+        </div>
+        <div class="top-right">
+          <a class="top-cta" href="#chat">✦ 对话创建任务</a>
+          <span id="zone" class="zone-pill">Asia/Shanghai</span>
+        </div>
+      </header>
       <div class="workspace" id="workspace" aria-live="polite"></div>
     </main>
   </div>

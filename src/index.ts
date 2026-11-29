@@ -1,7 +1,8 @@
-import { audit, body, day, equal, int, json, Problem, reserve, seal, secretIssue, secretStatus, sessionSignature, settings, str, editSettings } from './core.ts';
-import type { Env } from './core.ts';
-import { chat, memoryRows, storeMemory } from './chat.ts';
-import { model } from './model.ts';
+import { audit, body, builtinHosts, day, dict, editSettings, equal, int, isUrlAllowed, json, Problem, publicUrl, readText, remote, reserve, seal, secretIssue, secretStatus, sessionSignature, settings, str, unseal } from './core.ts';
+import type { Env, Settings } from './core.ts';
+import { chatRich, memoryRows, parseTaskDraft, storeMemory } from './chat.ts';
+import type { ChatTurn } from './chat.ts';
+import { listRemoteModels, model } from './model.ts';
 import { changeTask, confirm, history, proposeDeletion, prune, saveTask, tasks, tick } from './tasks.ts';
 import { WeChat, wechatCall } from './wechat.ts';
 
@@ -30,6 +31,29 @@ async function signIn(env: Env, request: Request) {
   const response = json({ ok: true });
   response.headers.set('Set-Cookie', setCookie(request, value + '.' + await sessionSignature(env, value), sessionSeconds));
   return response;
+}
+
+async function maybeApproveTaskHosts(env: Env, config: Settings, payload: Record<string, unknown>): Promise<Settings> {
+  if (payload.approveHosts !== true) return config;
+  const params = dict(payload.params);
+  if (!Array.isArray(params.urls) || !params.urls.length) return config;
+  const hosts = [...config.hosts];
+  const added: string[] = [];
+  for (const rawUrl of params.urls.slice(0, 3)) {
+    const url = publicUrl(rawUrl);
+    if (!isUrlAllowed(url, { ...config, hosts })) {
+      if (hosts.length >= 30) throw new Problem('已达到 30 个批准域名上限，请先在设置中清理');
+      hosts.push(url.hostname.toLowerCase());
+      added.push(url.hostname.toLowerCase());
+    }
+  }
+  if (!added.length) return config;
+  const updated: Settings = { ...config, hosts };
+  await env.DB.batch([
+    env.DB.prepare("INSERT INTO settings VALUES('config',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").bind(JSON.stringify(updated)),
+    audit(env.DB, 'settings.approve_host', added.join(','))
+  ]);
+  return updated;
 }
 
 async function testWeChat(env: Env) {
@@ -75,7 +99,15 @@ async function api(request: Request, env: Env, url: URL) {
       limits: { ai: config.calls, run: config.runs, poll: config.polls } });
   }
   if (path === '/api/tasks' && method === 'GET') return json(await tasks(env.DB));
-  if (path === '/api/tasks' && method === 'POST') return json(await saveTask(env.DB, config, await body(request)), 201);
+  if (path === '/api/tasks/parse' && method === 'POST') {
+    const data = await body(request);
+    return json(await parseTaskDraft(env, config, str(data.prompt, 2001)));
+  }
+  if (path === '/api/tasks' && method === 'POST') {
+    const data = await body(request);
+    const effective = await maybeApproveTaskHosts(env, config, data);
+    return json(await saveTask(env.DB, effective, data), 201);
+  }
   if (path === '/api/tasks/delete' && method === 'POST') {
     const data = await body(request);
     if (!Array.isArray(data.ids) || data.ids.some(id => typeof id !== 'string')) throw new Problem('任务 ID 无效');
@@ -83,7 +115,11 @@ async function api(request: Request, env: Env, url: URL) {
   }
   if (path === '/api/tasks/confirm' && method === 'POST') return json({ deleted: await confirm(env.DB, 'web', str((await body(request)).code).toUpperCase()) });
   const match = /^\/api\/tasks\/([a-f\d-]{36})(?:\/(pause|resume|run))?$/.exec(path);
-  if (match && method === 'PUT' && !match[2]) return json(await saveTask(env.DB, config, await body(request), match[1]));
+  if (match && method === 'PUT' && !match[2]) {
+    const data = await body(request);
+    const effective = await maybeApproveTaskHosts(env, config, data);
+    return json(await saveTask(env.DB, effective, data, match[1]));
+  }
   if (match && method === 'POST' && match[2]) return json(await changeTask(env.DB, match[1], match[2] as 'pause' | 'resume' | 'run'));
   if (path === '/api/runs' && method === 'GET') return json(await history(env.DB, str(url.searchParams.get('task'), 50) || undefined, int(Number(url.searchParams.get('limit')), 1, 100, 35)));
   const redeliver = /^\/api\/runs\/([a-f\d:-]{36,60})\/redeliver$/.exec(path);
@@ -95,13 +131,35 @@ async function api(request: Request, env: Env, url: URL) {
     if (!result.meta.changes) throw new Problem('该记录当前无法重发', 409);
     return json({ ok: true });
   }
-  if (path === '/api/chat' && method === 'POST') return json({ reply: await chat(env, config, 'web', str((await body(request)).message, 2001), async () => {
-    const response = await testWeChat(env);
-    if (!response.ok) throw new Problem(str((await response.json<{error?: string}>()).error) || '微信测试消息发送失败', response.status);
-  }) });
+  if (path === '/api/chat' && method === 'POST') {
+    const data = await body(request);
+    const chatHistory: ChatTurn[] = Array.isArray(data.history)
+      ? data.history.slice(-8).map(item => {
+        const entry = dict(item);
+        return { role: entry.role === 'assistant' ? 'assistant' as const : 'user' as const, text: str(entry.text, 500) };
+      }).filter(item => item.text)
+      : [];
+    return json(await chatRich(env, config, 'web', str(data.message, 2001), {
+      history: chatHistory,
+      sendTest: async () => {
+        const response = await testWeChat(env);
+        if (!response.ok) throw new Problem(str((await response.json<{error?: string}>()).error) || '微信测试消息发送失败', response.status);
+      }
+    }));
+  }
   if (path === '/api/settings' && method === 'GET') {
-    const keys = (await env.DB.prepare("SELECT key FROM settings WHERE key IN ('model_key','search_key')").all<{key:string}>()).results.map(row => row.key);
-    return json({ ...config, modelKeySet: keys.includes('model_key'), searchKeySet: keys.includes('search_key') });
+    const [keysResult, modelStatus] = await Promise.all([
+      env.DB.prepare("SELECT key FROM settings WHERE key IN ('model_key','search_key')").all<{key:string}>(),
+      env.DB.prepare("SELECT value FROM settings WHERE key='model_health'").first<string>('value')
+    ]);
+    const keys = keysResult.results.map(row => row.key);
+    return json({
+      ...config,
+      modelKeySet: keys.includes('model_key'),
+      searchKeySet: keys.includes('search_key'),
+      builtinHosts: [...builtinHosts],
+      modelStatus: modelStatus ? JSON.parse(modelStatus) : null
+    });
   }
   if (path === '/api/settings' && method === 'PUT') {
     const data = await body(request);
@@ -121,15 +179,72 @@ async function api(request: Request, env: Env, url: URL) {
     await env.DB.batch(statements);
     return json({ ok: true });
   }
+  if (path === '/api/model/models' && method === 'POST') {
+    const data = await body(request);
+    const baseUrl = str(data.baseUrl, 2000) || config.baseUrl;
+    if (!baseUrl) throw new Problem('请先填写 API Base URL');
+    const models = await listRemoteModels(env, baseUrl, str(data.modelKey, 4096) || undefined);
+    return json({ models });
+  }
   if (path === '/api/model/test' && method === 'POST') {
-    let status;
+    const data = await body(request).catch(() => ({} as Record<string, unknown>));
+    const hasDraft = Boolean(data.provider || data.model || data.baseUrl || data.modelKey);
+    const testConfig = hasDraft
+      ? editSettings({
+        provider: data.provider ?? config.provider,
+        model: data.model ?? config.model,
+        baseUrl: data.baseUrl ?? config.baseUrl,
+        maxTokens: 128,
+        temperature: 0
+      }, config)
+      : { ...config, maxTokens: 128 };
+    const apiKey = str(data.modelKey, 4096) || undefined;
+    const started = Date.now();
+    let status: { ok: boolean; time: number; durationMs: number; provider: string; model: string; draft: boolean; error?: string };
     try {
-      const response = await model(env, { ...config, maxTokens: 128 }, '返回 JSON 对象 {"ok":true}', '测试结构化输出', true);
+      const response = await model(env, testConfig, '返回 JSON 对象 {"ok":true}', '测试结构化输出', true, { apiKey });
       if (!response || typeof response === 'string' || response.ok !== true) throw new Problem('模型未遵循结构化输出要求');
-      status = { ok: true, time: Date.now() };
-    } catch (error) { status = { ok: false, time: Date.now(), error: error instanceof Problem ? error.message : '连接测试失败' }; }
-    await env.DB.prepare("INSERT INTO settings VALUES('model_health',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").bind(JSON.stringify(status)).run();
+      status = { ok: true, time: Date.now(), durationMs: Date.now() - started, provider: testConfig.provider, model: testConfig.model, draft: hasDraft };
+    } catch (error) {
+      status = {
+        ok: false,
+        time: Date.now(),
+        durationMs: Date.now() - started,
+        provider: testConfig.provider,
+        model: testConfig.model,
+        draft: hasDraft,
+        error: error instanceof Problem ? error.message : '连接测试失败'
+      };
+    }
+    const matchesSaved = !apiKey && testConfig.provider === config.provider && testConfig.model === config.model && testConfig.baseUrl === config.baseUrl;
+    if (!hasDraft || matchesSaved) {
+      await env.DB.prepare("INSERT INTO settings VALUES('model_health',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").bind(JSON.stringify(status)).run();
+    }
     return json(status, status.ok ? 200 : 502);
+  }
+  if (path === '/api/search/test' && method === 'POST') {
+    const data = await body(request).catch(() => ({} as Record<string, unknown>));
+    const rawUrl = str(data.searchUrl, 2000) || config.searchUrl;
+    if (!rawUrl) throw new Problem('请先填写搜索 GET 地址');
+    const targetUrl = publicUrl(rawUrl);
+    targetUrl.searchParams.set('q', str(data.query, 80) || 'AI');
+    const overrideKey = str(data.searchKey, 4096);
+    const headers = new Headers({ Accept: 'application/json' });
+    if (overrideKey) {
+      headers.set('Authorization', 'Bearer ' + overrideKey);
+    } else {
+      const secret = await env.DB.prepare("SELECT value FROM settings WHERE key='search_key'").first<string>('value');
+      if (secret) headers.set('Authorization', 'Bearer ' + await unseal<string>(env, 'search_key', secret));
+    }
+    const started = Date.now();
+    const res = await remote(targetUrl, { headers }, 10_000);
+    const raw = await readText(res.body, 80_000);
+    if (!res.ok) throw new Problem('搜索接口返回 HTTP ' + res.status, 502);
+    let parsed: Record<string, unknown>;
+    try { parsed = dict(JSON.parse(raw)); } catch { throw new Problem('搜索接口响应不是有效 JSON', 502); }
+    if (!Array.isArray(parsed.results)) throw new Problem('搜索接口响应缺少 results 数组', 502);
+    const first = parsed.results.length ? dict(parsed.results[0]) : {};
+    return json({ ok: true, count: parsed.results.length, durationMs: Date.now() - started, sampleTitle: str(first.title, 120) });
   }
   if (path === '/api/memory' && method === 'GET') return json(await memoryRows(env, 100));
   if (path === '/api/memory' && method === 'PUT') {

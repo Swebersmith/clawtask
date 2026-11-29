@@ -1,9 +1,81 @@
 import { day, dict, Problem, publicUrl, readText, remote, reserve, str, unseal } from './core.ts';
 import type { Env, Settings } from './core.ts';
 
-export async function model(env: Env, config: Settings, system: string, input: string, structured = false) {
-  if (!await reserve(env.DB, 'ai', config.calls)) throw new Problem('今日 AI 调用额度已用完，UTC 00:00 恢复', 429);
-  const payload = {
+export interface ModelOptions {
+  apiKey?: string;
+  skipQuota?: boolean;
+}
+
+function apiErrorHint(status: number, rawBody: string): string {
+  let detail = '';
+  try {
+    const parsed = dict(JSON.parse(rawBody));
+    const err = dict(parsed.error);
+    detail = str(err.message ?? parsed.message ?? parsed.detail, 180);
+  } catch {
+    detail = str(rawBody.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' '), 120);
+  }
+  const hint = status === 401 ? 'API Key 无效或已过期'
+    : status === 403 ? '权限不足或区域受限'
+    : status === 404 ? 'Base URL 路径或模型名称不存在'
+    : status === 429 ? '余额不足或触发频率限制'
+    : status >= 500 ? '模型服务商暂时故障'
+    : '请求参数不被该接口接受';
+  return '兼容模型接口返回 HTTP ' + status + '（' + hint + (detail ? '：' + detail : '') + '）';
+}
+
+function extractJsonObject(text: string): Record<string, unknown> {
+  const cleaned = text.trim().replace(/^```(?:json)?\s*|\s*```$/gi, '').trim();
+  try {
+    const parsed = JSON.parse(cleaned);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return dict(parsed);
+  } catch { /* fallback below */ }
+  const start = cleaned.indexOf('{');
+  const end = cleaned.lastIndexOf('}');
+  if (start !== -1 && end > start) {
+    try {
+      const parsed = JSON.parse(cleaned.slice(start, end + 1));
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return dict(parsed);
+    } catch { /* throw below */ }
+  }
+  throw new Problem('模型未返回可验证的 JSON 任务指令', 502);
+}
+
+async function resolveCustomKey(env: Env, overrideKey?: string): Promise<string> {
+  const trimmed = str(overrideKey, 4096);
+  if (trimmed) return trimmed;
+  const secret = await env.DB.prepare("SELECT value FROM settings WHERE key='model_key'").first<string>('value');
+  if (!secret) throw new Problem('请填写或在设置中保存模型 API Key');
+  return unseal<string>(env, 'model_key', secret);
+}
+
+export async function listRemoteModels(env: Env, baseUrl: string, overrideKey?: string): Promise<string[]> {
+  const base = str(baseUrl, 2000).replace(/\/+$/, '').replace(/\/chat\/completions$/i, '');
+  const url = publicUrl(base + '/models');
+  const key = await resolveCustomKey(env, overrideKey);
+  let response: Response;
+  try {
+    response = await remote(url, {
+      method: 'GET',
+      headers: { Accept: 'application/json', Authorization: 'Bearer ' + key }
+    }, 12_000);
+  } catch (error) {
+    if (error instanceof Problem) throw error;
+    throw new Problem('获取模型列表超时或连接失败', 502);
+  }
+  const raw = await readText(response.body, 250_000);
+  if (!response.ok) throw new Problem(apiErrorHint(response.status, raw), 502);
+  let parsed: Record<string, unknown>;
+  try { parsed = dict(JSON.parse(raw)); }
+  catch { throw new Problem('模型列表响应不是有效的 JSON', 502); }
+  const list = Array.isArray(parsed.data) ? parsed.data : Array.isArray(parsed.models) ? parsed.models : [];
+  const ids = list.map(item => str(typeof item === 'string' ? item : dict(item).id ?? dict(item).name, 160)).filter(Boolean);
+  return [...new Set(ids)].sort((a, b) => a.localeCompare(b)).slice(0, 120);
+}
+
+export async function model(env: Env, config: Settings, system: string, input: string, structured = false, options?: ModelOptions) {
+  if (!options?.skipQuota && !await reserve(env.DB, 'ai', config.calls)) throw new Problem('今日 AI 调用额度已用完，UTC 00:00 恢复', 429);
+  const basePayload = {
     messages: [{ role: 'system', content: system + (config.system ? '\n用户偏好（受以上规则约束）：' + config.system : '') },
       { role: 'user', content: input }],
     max_tokens: config.maxTokens,
@@ -13,19 +85,29 @@ export async function model(env: Env, config: Settings, system: string, input: s
   let data: Record<string, unknown>;
   try {
     if (config.provider === 'custom') {
-      const secret = await env.DB.prepare("SELECT value FROM settings WHERE key='model_key'").first<string>('value');
-      if (!secret) throw new Problem('请在设置中保存模型 API Key');
+      const apiKey = await resolveCustomKey(env, options?.apiKey);
       const base = config.baseUrl.replace(/\/+$/, '');
       const url = publicUrl(base.endsWith('/chat/completions') ? base : base + '/chat/completions');
-      const response = await remote(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + await unseal<string>(env, 'model_key', secret) },
-        body: JSON.stringify({ ...payload, model: config.model, stream: false })
-      }, 22_000);
-      if (!response.ok) throw new Problem('兼容模型接口返回 HTTP ' + response.status, 502);
-      data = dict(JSON.parse(await readText(response.body, 65_536)));
+      const sendRequest = async (useResponseFormat: boolean) => {
+        const bodyObj: Record<string, unknown> = { ...basePayload, model: config.model, stream: false };
+        if (!useResponseFormat) delete bodyObj.response_format;
+        const response = await remote(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + apiKey },
+          body: JSON.stringify(bodyObj)
+        }, 22_000);
+        const raw = await readText(response.body, 128_000);
+        return { response, raw };
+      };
+      let { response, raw } = await sendRequest(structured);
+      // Fallback once if provider rejects response_format json_object
+      if (!response.ok && structured && response.status === 400 && /response_format|json_object/i.test(raw)) {
+        ({ response, raw } = await sendRequest(false));
+      }
+      if (!response.ok) throw new Problem(apiErrorHint(response.status, raw), 502);
+      data = dict(JSON.parse(raw));
     } else {
-      data = dict(await env.AI.run(config.model as Parameters<Ai['run']>[0], payload, { signal: AbortSignal.timeout(22_000) } as AiOptions));
+      data = dict(await env.AI.run(config.model as Parameters<Ai['run']>[0], basePayload, { signal: AbortSignal.timeout(22_000) } as AiOptions));
     }
   } catch (error) {
     if (error instanceof Problem) throw error;
@@ -43,6 +125,5 @@ export async function model(env: Env, config: Settings, system: string, input: s
   const text = str(output, 9000);
   if (!text) throw new Problem('模型返回空内容', 502);
   if (!structured) return text;
-  try { return dict(JSON.parse(text.replace(/^```(?:json)?\s*|\s*```$/gi, ''))); }
-  catch { throw new Problem('模型未返回可验证的任务指令', 502); }
+  return extractJsonObject(text);
 }
