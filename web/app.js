@@ -81,6 +81,12 @@ const providerPresets = [
     models: ['openai/gpt-4o-mini', 'google/gemini-2.0-flash-001', 'anthropic/claude-3.5-sonnet']
   },
   {
+    id: 'groq', name: 'GroqCloud', tag: '极速免费', desc: '超快推理 · Qwen / GPT-OSS',
+    provider: 'custom', baseUrl: 'https://api.groq.com/openai/v1',
+    defaultModel: 'qwen/qwen3.8-27b',
+    models: ['qwen/qwen3.8-27b', 'openai/gpt-oss-120b', 'openai/gpt-oss-20b']
+  },
+  {
     id: 'gemini', name: 'Google Gemini', tag: 'OpenAI 兼容', desc: 'Gemini 3.5 / 3.8',
     provider: 'custom', baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
     defaultModel: 'gemini-3.5-flash',

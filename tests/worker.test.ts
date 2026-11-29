@@ -305,6 +305,10 @@ test('normalizeHost extracts hostnames from URLs, model lists remote models and 
       filterAndRankModels(['models/gemini-2.5-flash', 'models/gemini-2.5-flash-preview-tts', 'models/gemini-embedding-001', 'models/gemini-3.5-flash', 'models/gemini-3.8-flash', 'models/gemini-4-neon', 'models/lyria-3.5']),
       ['gemini-4-neon', 'gemini-3.8-flash', 'gemini-3.5-flash', 'gemini-2.5-flash']
     );
+    assert.deepEqual(
+      filterAndRankModels(['qwen/qwen3.8-27b', 'openai/gpt-oss-120b', 'openai/gpt-oss-safeguard-20b', 'meta-llama/llama-prompt-guard-2-86m', 'canopylabs/orpheus-v1-english', 'whisper-large-v3']),
+      ['qwen/qwen3.8-27b', 'openai/gpt-oss-120b']
+    );
     const customCfg = { ...cfg, provider: 'custom' as const, baseUrl: 'https://api.example.org/v1', model: 'deepseek-chat' };
     const out = await model(env, customCfg, 'return json', 'test', true, { apiKey: 'sk-test' });
     assert.deepEqual(out, { ok: true });

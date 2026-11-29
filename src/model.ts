@@ -51,7 +51,7 @@ async function resolveCustomKey(env: Env, overrideKey?: string): Promise<string>
   return unseal<string>(env, 'model_key', secret);
 }
 
-const nonChatModelPattern = /(?:^|[-/_])(embedding|embed|tts|image|imagen|audio|live|transcribe|whisper|dall-e|moderation|rerank|bge|lyria|genie|veo|robotics|computer-use|aqa|banana|decision|speech|video|flux|sdxl|ocr|sora)(?:$|[-/_.\d])/i;
+const nonChatModelPattern = /(?:^|[-/_])(embedding|embed|tts|image|imagen|audio|live|transcribe|whisper|dall-e|moderation|rerank|bge|lyria|genie|veo|robotics|computer-use|aqa|banana|decision|speech|video|flux|sdxl|ocr|sora|guard|safeguard|orpheus)(?:$|[-/_.\d])/i;
 const nicheModelPattern = /(?:preview|exp|experimental|deep-research|customtools|antigravity|latest)/i;
 
 function modelVersionScore(id: string): number {
