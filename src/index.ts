@@ -149,9 +149,9 @@ async function api(request: Request, env: Env, url: URL) {
   if (path === '/api/chat' && method === 'POST') {
     const data = await body(request);
     const chatHistory: ChatTurn[] = Array.isArray(data.history)
-      ? data.history.slice(-8).map(item => {
+      ? data.history.slice(-16).map(item => {
         const entry = dict(item);
-        return { role: entry.role === 'assistant' ? 'assistant' as const : 'user' as const, text: str(entry.text, 500) };
+        return { role: entry.role === 'assistant' ? 'assistant' as const : 'user' as const, text: str(entry.text, 600) };
       }).filter(item => item.text)
       : [];
     const result = await chatRich(env, config, 'web', str(data.message, 2001), {
@@ -262,17 +262,17 @@ async function api(request: Request, env: Env, url: URL) {
     const first = parsed.results.length ? dict(parsed.results[0]) : {};
     return json({ ok: true, count: parsed.results.length, durationMs: Date.now() - started, sampleTitle: str(first.title, 120) });
   }
-  if (path === '/api/memory' && method === 'GET') return json(await memoryRows(env, 100));
+  if (path === '/api/memory' && method === 'GET') return json(await memoryRows(env, 200));
   if (path === '/api/memory' && method === 'PUT') {
     const value = await body(request);
     if (!config.memory) throw new Problem('记忆已关闭');
-    await storeMemory(env, str(value.key, 71), str(value.value, 1201));
+    await storeMemory(env, str(value.key, 101), str(value.value, 4001));
     await audit(env.DB, 'memory.write', '').run();
     return json({ ok: true });
   }
   if (path === '/api/memory' && method === 'DELETE') {
     const value = await body(request);
-    const key = str(value.key, 70);
+    const key = str(value.key, 100);
     if (!key && value.confirm !== '清空记忆') throw new Problem('请确认清空记忆');
     await env.DB.batch([key ? env.DB.prepare('DELETE FROM memory WHERE key=?').bind(key) : env.DB.prepare('DELETE FROM memory'),
       audit(env.DB, key ? 'memory.delete' : 'memory.clear', '')]);

@@ -5,7 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { definition, describeSchedule, editSettings, engineeringFeed, newsFeed, nextRun, normalizeHost, publicUrl, remote, reserve, seal, secretIssue, secretStatus, settings, societyFeed, unseal } from '../src/core.ts';
 import type { Env } from '../src/core.ts';
 import { changeTask, confirm, history, proposeDeletion, runMessages, saveTask, tasks, tick } from '../src/tasks.ts';
-import { chat, chatRich, parseTaskDraft } from '../src/chat.ts';
+import { chat, chatRich, memoryRows, parseTaskDraft, RECENT_DIALOG_KEY, storeMemory } from '../src/chat.ts';
 import { filterAndRankModels, listRemoteModels, model } from '../src/model.ts';
 import { execute, feed } from '../src/tools.ts';
 
@@ -350,4 +350,54 @@ test('chat handles non-task questions even when model omits action, uses unknown
   const updated = editSettings({ calls: 2000, runs: 500 }, cfg);
   assert.equal(updated.calls, 2000);
   assert.equal(updated.runs, 500);
+});
+
+test('expanded long-term memory supports batch remember, auto memorize, rolling 8-turn summary, and ai task context', async () => {
+  const { env } = environment(), cfg = await settings(env.DB);
+  // Supports longer memory values (up to 4000 chars)
+  await storeMemory(env, '个人背景', 'a'.repeat(2500));
+
+  // Batch remember
+  env.AI = {
+    run: async () => ({
+      response: {
+        action: 'remember',
+        items: [
+          { key: '称呼', value: '小明' },
+          { key: '职业', value: '机械工程师' }
+        ]
+      }
+    })
+  } as unknown as Ai;
+  const remReply = await chat(env, cfg, 'web', '记住我叫小明，是一名机械工程师');
+  assert.match(remReply, /2 条信息/);
+
+  // Auto memorize inside reply + rolling dialog history (keeps multiple turns)
+  env.AI = {
+    run: async () => ({
+      response: { action: 'reply', reply: '好的小明！', memorize: [{ key: '偏好', value: '回答要简洁' }] }
+    })
+  } as unknown as Ai;
+  const r1 = await chat(env, cfg, 'web', '第一轮对话内容');
+  assert.match(r1, /已顺便记住：偏好/);
+  env.AI = { run: async () => ({ response: { action: 'reply', reply: '收到第二轮！' } }) } as unknown as Ai;
+  await chat(env, cfg, 'web', '第二轮对话内容');
+
+  const rows = await memoryRows(env, 30);
+  const recent = rows.find(r => r.key === RECENT_DIALOG_KEY);
+  assert.ok(recent?.value.includes('第一轮对话内容'));
+  assert.ok(recent?.value.includes('第二轮对话内容'));
+
+  // AI scheduled task receives userMemory
+  let seenInput = '';
+  env.AI = {
+    run: async (_name: string, payload: any) => {
+      seenInput = payload.messages[1].content;
+      return { response: '定制每日内容' };
+    }
+  } as unknown as Ai;
+  const def = definition({ title: '每日学习', type: 'ai', schedule: { type: 'cron', expression: '0 8 * * *' }, params: { text: '推荐学习内容' } }, cfg);
+  await execute(env, cfg, def, null);
+  assert.match(seenInput, /机械工程师/);
+  assert.match(seenInput, /回答要简洁/);
 });

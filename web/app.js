@@ -987,9 +987,9 @@ function conversation(target) {
   const sendPrompt = async text => {
     const clean = text.trim();
     if (!clean || loading) return;
-    const historyPayload = chatMessages.slice(-6).map(m => ({ role: m.role, text: m.text }));
+    const historyPayload = chatMessages.slice(-16).map(m => ({ role: m.role, text: m.text }));
     chatMessages.push({ role: 'user', text: clean, time: Date.now() });
-    if (chatMessages.length > 40) chatMessages.splice(0, chatMessages.length - 40);
+    if (chatMessages.length > 60) chatMessages.splice(0, chatMessages.length - 60);
     message.value = '';
     loading = true;
     submit.disabled = true;
@@ -1951,17 +1951,20 @@ async function settingsPage(target) {
       await render();
     }, 'sm danger')
   );
-  target.append(panel('已保存的长期记忆', memory, memHeadActions));
+  target.append(panel(`已保存的长期记忆（共 ${rows.length} 条 · 对话每次自动载入最近 25 条）`, memory, memHeadActions));
 }
 
 function memoryEditor(record) {
   const form = el('form', 'stack');
-  form.append(field('记忆名称', 'key', record?.key ?? ''), field('记忆内容', 'value', record?.value ?? '', null, 'textarea'));
+  form.append(
+    field('记忆名称（最多 100 字）', 'key', record?.key ?? ''),
+    field('记忆内容（最多 4000 字）', 'value', record?.value ?? '', null, 'textarea')
+  );
   form.elements.key.readOnly = !!record;
   form.elements.key.required = true;
   form.elements.value.required = true;
-  form.elements.key.maxLength = 70;
-  form.elements.value.maxLength = 1200;
+  form.elements.key.maxLength = 100;
+  form.elements.value.maxLength = 4000;
   const submit = formActions(form, '保存记忆', true);
   form.onsubmit = event => {
     event.preventDefault();
