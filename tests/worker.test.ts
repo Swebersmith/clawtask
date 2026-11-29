@@ -534,3 +534,46 @@ test('externalSearch supports Exa POST x-api-key highlights and integrates with 
     assert.match(reply, /https:\/\/exa-report\.example\.org\/2026/);
   } finally { globalThis.fetch = original; }
 });
+
+test('chat executes multi-action compound commands and batch run/pause/resume in one turn', async () => {
+  const { env } = environment(), cfg = await settings(env.DB);
+  const a = await saveTask(env.DB, cfg, reminder('新闻总结'));
+  const b = await saveTask(env.DB, cfg, reminder('喝水提醒'));
+
+  // Compound 1: list + run all
+  env.AI = {
+    run: async () => ({
+      response: {
+        actions: [
+          { action: 'list' },
+          { action: 'run', all: true }
+        ]
+      }
+    })
+  } as unknown as Ai;
+  const r1 = await chatRich(env, cfg, 'web', '目前有什么任务，都给我执行一次');
+  assert.equal(r1.action, 'multi');
+  assert.match(r1.reply, /当前共有 2 个任务/);
+  assert.match(r1.reply, /已批量加入执行队列（2 个任务）/);
+  assert.equal((await history(env.DB)).length, 2);
+
+  // Compound 2: update task 1 + propose delete task 2
+  env.AI = {
+    run: async () => ({
+      response: {
+        actions: [
+          { action: 'update', id: a.id, task: { schedule: { type: 'cron', expression: '0 10 * * *' } } },
+          { action: 'delete', ids: [b.id] }
+        ]
+      }
+    })
+  } as unknown as Ai;
+  const r2 = await chatRich(env, cfg, 'web', '第二个删了，第一个改到每天早上十点');
+  assert.equal(r2.action, 'multi');
+  assert.match(r2.reply, /已更新定时任务/);
+  assert.match(r2.reply, /即将删除以下任务/);
+  assert.ok(r2.pendingDelete?.code);
+  assert.deepEqual(r2.pendingDelete?.titles, ['喝水提醒']);
+  const updatedA = (await tasks(env.DB)).find(t => t.id === a.id);
+  assert.equal(updatedA?.definition.schedule.expression, '0 10 * * *');
+});
