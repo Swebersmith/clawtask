@@ -116,7 +116,7 @@ export function editSettings(input: unknown, old: Settings): Settings {
   result.system = str(result.system, 1200);
   result.temperature = typeof result.temperature === 'number' && result.temperature >= 0 && result.temperature <= 2 ? result.temperature : old.temperature;
   for (const [name, lower, upper] of [
-    ['runs', 0, 240], ['calls', 0, 200], ['polls', 0, 1440], ['maxTokens', 128, 4096], ['contextHours', 0, 720]
+    ['runs', 0, 1440], ['calls', 0, 5000], ['polls', 0, 1440], ['maxTokens', 128, 4096], ['contextHours', 0, 720]
   ] as const) result[name] = int(result[name], lower, upper, old[name]);
   return result;
 }

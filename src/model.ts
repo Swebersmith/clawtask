@@ -4,6 +4,7 @@ import type { Env, Settings } from './core.ts';
 export interface ModelOptions {
   apiKey?: string;
   skipQuota?: boolean;
+  allowTextFallback?: boolean;
 }
 
 function apiErrorHint(status: number, rawBody: string): string {
@@ -125,5 +126,9 @@ export async function model(env: Env, config: Settings, system: string, input: s
   const text = str(output, 9000);
   if (!text) throw new Problem('模型返回空内容', 502);
   if (!structured) return text;
-  return extractJsonObject(text);
+  try { return extractJsonObject(text); }
+  catch (error) {
+    if (options?.allowTextFallback) return { action: 'reply', reply: text };
+    throw error;
+  }
 }

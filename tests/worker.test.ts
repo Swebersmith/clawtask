@@ -322,3 +322,28 @@ test('parseTaskDraft parses natural language into structured task preview and de
   assert.equal(draft.ok, true);
   assert.deepEqual(draft.unapprovedHosts, ['feeds.example.org']);
 });
+
+test('chat handles non-task questions even when model omits action, uses unknown action, or replies in plain text', async () => {
+  const { env } = environment(), cfg = await settings(env.DB);
+
+  // Case 1: Model omits action and returns { reply }
+  env.AI = { run: async () => ({ response: { reply: '目前支持定时提醒、AI 智能任务、资讯总结等 8 类任务。' } }) } as unknown as Ai;
+  assert.match(await chat(env, cfg, 'web', '目前可以添加什么任务'), /8 类任务/);
+
+  // Case 2: Model invents unknown action like "help" with message
+  env.AI = { run: async () => ({ response: { action: 'help', message: '你可以直接告诉我时间和内容，比如每天 8 点提醒我喝水。' } }) } as unknown as Ai;
+  assert.match(await chat(env, cfg, 'web', '怎么用'), /提醒我喝水/);
+
+  // Case 3: Model replies with plain conversational text instead of JSON
+  env.AI = { run: async () => ({ response: '你好！我是 ClawTask，可以帮你创建任意定时任务。' }) } as unknown as Ai;
+  assert.match(await chat(env, cfg, 'web', '你好'), /ClawTask/);
+
+  // Case 4: Model returns structured JSON object without action or reply key
+  env.AI = { run: async () => ({ response: { supported_tasks: [{ name: '定时提醒', description: '到点推送提醒' }] } }) } as unknown as Ai;
+  assert.match(await chat(env, cfg, 'web', '支持什么'), /定时提醒/);
+
+  // Case 5: AI call quota accepts up to 5000
+  const updated = editSettings({ calls: 2000, runs: 500 }, cfg);
+  assert.equal(updated.calls, 2000);
+  assert.equal(updated.runs, 500);
+});

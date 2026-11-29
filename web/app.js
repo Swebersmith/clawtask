@@ -723,7 +723,7 @@ async function overview(target) {
   usageWrap.append(usageGrid, usageFoot);
 
   target.append(
-    panel('每日应用额度', usageWrap),
+    panel('每日应用额度', usageWrap, anchor('调整上限 →', '#settings', 'btn-link sm')),
     panel('即将执行', taskList(active.sort((a, b) => a.next_at - b.next_at).slice(0, 5), false), anchor('全部任务 →', '#tasks', 'btn-link sm')),
     panel('最近执行记录', runList(data.runs, false), anchor('全部记录 →', '#runs', 'btn-link sm'))
   );
@@ -1712,17 +1712,31 @@ async function settingsPage(target) {
   form.append(panel('联网白名单与搜索接口', network));
 
   // --- Section 3: Quota, Timezone & Memory ---
+  const quotaWrap = el('div', 'stack');
   const resources = el('div', 'split');
   resources.append(
     field('默认时区（IANA）', 'timezone', config.timezone),
-    field('每日任务执行上限', 'runs', config.runs, null, 'number'),
-    field('每日 AI 调用上限', 'calls', config.calls, null, 'number'),
-    field('每日微信轮询上限', 'polls', config.polls, null, 'number'),
+    field('每日任务执行上限（0–1440）', 'runs', config.runs, null, 'number'),
+    field('每日 AI 调用上限（0–5000）', 'calls', config.calls, null, 'number', 'Workers AI 免费额度建议 25–50；自有第三方 API 可设 500–5000（0=禁用）'),
+    field('每日微信轮询上限（0–1440）', 'polls', config.polls, null, 'number'),
     field('微信上下文时限（小时，0 由 iLink 决定）', 'contextHours', config.contextHours, null, 'number'),
     field('启用微信每分钟轮询', 'poll', config.poll, null, 'checkbox')
   );
+  const quotaPresets = el('div', 'chip-row');
+  quotaPresets.append(el('span', 'muted small', 'AI 调用上限快捷填入：'));
+  for (const [label, value] of [
+    ['Workers AI 免费推荐 (25)', 25],
+    ['日常使用 (200)', 200],
+    ['自有 API 高额度 (2000)', 2000]
+  ]) {
+    const c = el('button', 'chip', label);
+    c.type = 'button';
+    c.onclick = () => { form.elements.calls.value = String(value); toast('已填入每日 AI 调用上限：' + value + '，请点击底部保存'); };
+    quotaPresets.append(c);
+  }
+  quotaWrap.append(resources, quotaPresets);
   form.append(
-    panel('配额与时区', resources),
+    panel('配额与时区', quotaWrap),
     panel('长期记忆开关', field('启用 AI 长期记忆（对话中可记住你的偏好与习惯）', 'memory', config.memory, null, 'checkbox'))
   );
 
