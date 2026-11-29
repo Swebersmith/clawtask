@@ -51,6 +51,36 @@ async function resolveCustomKey(env: Env, overrideKey?: string): Promise<string>
   return unseal<string>(env, 'model_key', secret);
 }
 
+const nonChatModelPattern = /(?:^|[-/_])(embedding|embed|tts|image|imagen|audio|live|transcribe|whisper|dall-e|moderation|rerank|bge|lyria|genie|veo|robotics|computer-use|aqa|banana|decision|speech|video|flux|sdxl|ocr|sora)(?:$|[-/_.\d])/i;
+const nicheModelPattern = /(?:preview|exp|experimental|deep-research|customtools|antigravity|latest)/i;
+
+function modelVersionScore(id: string): number {
+  let best = 0;
+  for (const m of id.matchAll(/(?:^|[-/_a-z])(\d{1,2})(?:\.(\d{1,2}))?(?=$|[-/_a-z])/gi)) {
+    const major = Number(m[1]);
+    const minor = m[2] ? Number(m[2]) : 0;
+    // Ignore parameter counts like 70b / 32b / 2026 dates
+    if (major > 20) continue;
+    const score = major * 100 + minor;
+    if (score > best) best = score;
+  }
+  return best;
+}
+
+export function filterAndRankModels(rawIds: string[]): string[] {
+  const unique = [...new Set(rawIds.map(id => id.replace(/^models\//, '').trim()).filter(Boolean))];
+  const chatOnly = unique.filter(id => !nonChatModelPattern.test(id));
+  const pool = chatOnly.length ? chatOnly : unique;
+  return pool.sort((a, b) => {
+    const nicheA = nicheModelPattern.test(a) ? 1 : 0;
+    const nicheB = nicheModelPattern.test(b) ? 1 : 0;
+    if (nicheA !== nicheB) return nicheA - nicheB;
+    const verDiff = modelVersionScore(b) - modelVersionScore(a);
+    if (verDiff !== 0) return verDiff;
+    return a.localeCompare(b);
+  }).slice(0, 120);
+}
+
 export async function listRemoteModels(env: Env, baseUrl: string, overrideKey?: string): Promise<string[]> {
   const base = str(baseUrl, 2000).replace(/\/+$/, '').replace(/\/chat\/completions$/i, '');
   const url = publicUrl(base + '/models');
@@ -72,9 +102,9 @@ export async function listRemoteModels(env: Env, baseUrl: string, overrideKey?: 
   catch { throw new Problem('模型列表响应不是有效的 JSON', 502); }
   const list = Array.isArray(parsed.data) ? parsed.data : Array.isArray(parsed.models) ? parsed.models : [];
   const ids = list
-    .map(item => str(typeof item === 'string' ? item : dict(item).id ?? dict(item).name, 160).replace(/^models\//, ''))
+    .map(item => str(typeof item === 'string' ? item : dict(item).id ?? dict(item).name, 160))
     .filter(Boolean);
-  return [...new Set(ids)].sort((a, b) => a.localeCompare(b)).slice(0, 120);
+  return filterAndRankModels(ids);
 }
 
 export async function model(env: Env, config: Settings, system: string, input: string, structured = false, options?: ModelOptions) {

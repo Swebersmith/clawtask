@@ -1646,18 +1646,27 @@ async function settingsPage(target) {
     const f = form.elements;
     const res = await api('model/models', 'POST', { baseUrl: f.baseUrl.value.trim(), modelKey: f.modelKey.value.trim() });
     if (!res.models.length) { toast('该服务商返回了空模型列表', true); return; }
-    updateModelSuggestions(res.models);
-    toast('已拉取 ' + res.models.length + ' 个可用模型');
+    if (!f.model.value.trim() || !res.models.includes(f.model.value.trim())) {
+      f.model.value = res.models[0];
+      syncApiUi();
+    }
+    updateModelSuggestions(res.models, false);
+    toast('已拉取 ' + res.models.length + ' 个对话模型（已按新版本优先排序）');
   }, 'soft-primary');
   modelRow.append(modelInput, fetchModelsBtn);
   modelLabel.append(modelRow, dataList);
   const modelChips = el('div', 'chip-row');
   modelWrap.append(modelLabel, modelChips);
 
-  const updateModelSuggestions = list => {
+  let currentModelList = [];
+  let expandModels = false;
+  const updateModelSuggestions = (list, expanded = false) => {
+    currentModelList = list;
+    expandModels = expanded;
     dataList.replaceChildren(...list.map(id => option(id, id)));
     modelChips.replaceChildren();
-    for (const id of list.slice(0, 8)) {
+    const visible = expanded ? list : list.slice(0, 10);
+    for (const id of visible) {
       const c = el('button', 'chip' + (modelInput.value === id ? ' active' : ''), id);
       c.type = 'button';
       c.onclick = () => {
@@ -1666,6 +1675,12 @@ async function settingsPage(target) {
         syncApiUi();
       };
       modelChips.append(c);
+    }
+    if (list.length > 10) {
+      const toggle = el('button', 'chip soft-primary', expanded ? '收起列表' : '展开全部（共 ' + list.length + ' 个）');
+      toggle.type = 'button';
+      toggle.onclick = () => updateModelSuggestions(currentModelList, !expandModels);
+      modelChips.append(toggle);
     }
   };
 

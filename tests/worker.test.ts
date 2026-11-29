@@ -6,7 +6,7 @@ import { definition, describeSchedule, editSettings, engineeringFeed, newsFeed, 
 import type { Env } from '../src/core.ts';
 import { changeTask, confirm, history, proposeDeletion, runMessages, saveTask, tasks, tick } from '../src/tasks.ts';
 import { chat, chatRich, parseTaskDraft } from '../src/chat.ts';
-import { listRemoteModels, model } from '../src/model.ts';
+import { filterAndRankModels, listRemoteModels, model } from '../src/model.ts';
 import { execute, feed } from '../src/tools.ts';
 
 function environment() {
@@ -300,7 +300,11 @@ test('normalizeHost extracts hostnames from URLs, model lists remote models and 
   };
   try {
     const models = await listRemoteModels(env, 'https://api.example.org/v1', 'sk-test');
-    assert.deepEqual(models, ['deepseek-chat', 'gpt-4o-mini']);
+    assert.deepEqual(models, ['gpt-4o-mini', 'deepseek-chat']);
+    assert.deepEqual(
+      filterAndRankModels(['models/gemini-2.5-flash', 'models/gemini-2.5-flash-preview-tts', 'models/gemini-embedding-001', 'models/gemini-3.5-flash', 'models/gemini-3.8-flash', 'models/gemini-4-neon', 'models/lyria-3.5']),
+      ['gemini-4-neon', 'gemini-3.8-flash', 'gemini-3.5-flash', 'gemini-2.5-flash']
+    );
     const customCfg = { ...cfg, provider: 'custom' as const, baseUrl: 'https://api.example.org/v1', model: 'deepseek-chat' };
     const out = await model(env, customCfg, 'return json', 'test', true, { apiKey: 'sk-test' });
     assert.deepEqual(out, { ok: true });
