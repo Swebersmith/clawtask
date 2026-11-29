@@ -577,3 +577,36 @@ test('chat executes multi-action compound commands and batch run/pause/resume in
   const updatedA = (await tasks(env.DB)).find(t => t.id === a.id);
   assert.equal(updatedA?.definition.schedule.expression, '0 10 * * *');
 });
+
+test('chat blocks replayed run/delete actions from past dialog context when current prompt has no such intent', async () => {
+  const { env } = environment(), cfg = await settings(env.DB);
+  await saveTask(env.DB, cfg, reminder('国内外新闻总结'));
+  await saveTask(env.DB, cfg, reminder('抖音续火花提醒'));
+  await storeMemory(env, RECENT_DIALOG_KEY, '用户：目前有什么任务，都给我执行一次\n助手：当前共有 2 个任务');
+
+  let seenPayload: Record<string, unknown> = {};
+  env.AI = {
+    run: async (_name: string, payload: any) => {
+      seenPayload = JSON.parse(payload.messages[1].content);
+      // Simulate model accidentally replaying stale run:all from history alongside remembering the new preference
+      return {
+        response: {
+          actions: [
+            { action: 'run', all: true },
+            { action: 'remember', key: '偏好', value: '希望多一些科技相关的内容' }
+          ]
+        }
+      };
+    }
+  } as unknown as Ai;
+
+  const res = await chatRich(env, cfg, 'wx:owner', '希望多一些科技相关的内容');
+  // Verify recent dialog is separated from long-term memory
+  assert.ok(!Array.isArray(seenPayload.memory) || !(seenPayload.memory as any[]).some(m => m.key === RECENT_DIALOG_KEY));
+  assert.equal(seenPayload.currentInstruction, '希望多一些科技相关的内容');
+  // Verify replayed run:all was blocked, only remember ran!
+  assert.equal(res.action, 'remember');
+  assert.match(res.reply, /已长期记住「偏好」/);
+  assert.doesNotMatch(res.reply, /加入执行队列/);
+  assert.equal((await history(env.DB)).length, 0);
+});
