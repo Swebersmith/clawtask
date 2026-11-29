@@ -100,6 +100,13 @@ const providerPresets = [
   }
 ];
 
+const searchPresets = [
+  { id: 'exa', name: 'Exa Search', tag: 'AI 推荐', desc: '专为 AI 打造的语义搜索 · x-api-key', url: 'https://api.exa.ai/search' },
+  { id: 'tavily', name: 'Tavily', tag: '免费额度', desc: '每月 1,000 次免费 · Bearer Key', url: 'https://api.tavily.com/search' },
+  { id: 'brave', name: 'Brave Search', tag: '独立索引', desc: '实时网页索引 · Subscription Token', url: 'https://api.search.brave.com/res/v1/web/search' },
+  { id: 'custom', name: '自定义 GET 接口', tag: '兼容格式', desc: '任意返回 results 数组的 HTTPS 接口', url: '' }
+];
+
 const chatStarters = [
   { title: '🌐 实时联网查询', desc: '直接调用模型自带联网搜索核查最新动态', prompt: '帮我联网查一下今天最新的 AI 行业重大新闻' },
   { title: '📰 每日 AI 热点早报', desc: '每天早上 8 点抓取并总结最新 AI 资讯', prompt: '每天早上 8 点给我总结最新 AI 新闻' },
@@ -1883,19 +1890,67 @@ async function settingsPage(target) {
   hostBox.append(hostTagsWrap, addHostRow);
   renderHostTags();
 
+  const searchPresetWrap = el('div', 'stack-sm');
+  searchPresetWrap.append(el('span', 'muted small', '外部搜索服务商（点击一键填充，填好 API Key 后可直接测试；配置后对话与定时任务优先使用）'));
+  const searchPresetGrid = el('div', 'preset-grid');
+  const searchPresetBtns = new Map();
+  const detectSearchPreset = urlStr => {
+    const clean = (urlStr || '').trim();
+    if (!clean) return '';
+    const hit = searchPresets.find(p => p.url && clean.startsWith(p.url));
+    return hit ? hit.id : 'custom';
+  };
+  let selectedSearchId = detectSearchPreset(config.searchUrl);
+
   const searchGrid = el('div', 'split');
   searchGrid.append(
-    field('搜索 GET 接口地址（可选）', 'searchUrl', config.searchUrl, null, 'text', '返回 {"results":[{"title","url","snippet"}]}'),
-    field(config.searchKeySet ? '搜索 API Key（已配置，留空保留）' : '搜索 API Key（可选）', 'searchKey', '', null, 'password')
+    field('搜索接口地址（可选）', 'searchUrl', config.searchUrl, null, 'text', '支持 Exa / Tavily / Brave 或返回 results 数组的自定义 GET 接口'),
+    field(config.searchKeySet ? '搜索 API Key（已加密保存，留空保留）' : '搜索 API Key（可选）', 'searchKey', '', null, 'password', '使用 AES-GCM 加密存储；Exa 自动使用 x-api-key 请求头')
   );
+  const searchDiag = el('div', 'notice info');
+  searchDiag.hidden = !config.searchUrl;
+  searchDiag.textContent = config.searchUrl ? '💡 已配置外部搜索接口，可点击「⚡ 测试搜索接口（免保存）」验证连通性。' : '';
+
+  for (const sp of searchPresets) {
+    const b = el('button', 'preset-card' + (selectedSearchId === sp.id ? ' selected' : ''));
+    b.type = 'button';
+    const top = el('div', 'preset-card-head');
+    top.append(el('strong', '', sp.name), el('span', 'tag' + (sp.id === 'exa' ? ' good' : ''), sp.tag));
+    b.append(top, el('small', '', sp.desc));
+    b.onclick = () => {
+      selectedSearchId = sp.id;
+      for (const [id, btn] of searchPresetBtns) btn.classList.toggle('selected', id === sp.id);
+      if (sp.url) form.elements.searchUrl.value = sp.url;
+      else form.elements.searchUrl.focus();
+      searchDiag.hidden = false;
+      searchDiag.className = 'notice info';
+      searchDiag.textContent = sp.id === 'exa'
+        ? '💡 已选中 Exa Search（POST https://api.exa.ai/search），粘贴 Exa API Key 后点击下方测试并保存即可生效。'
+        : '💡 已填充 ' + sp.name + ' 接口地址，填入 API Key 后点击下方测试并保存即可生效。';
+    };
+    searchPresetBtns.set(sp.id, b);
+    searchPresetGrid.append(b);
+  }
+  searchPresetWrap.append(searchPresetGrid);
+
   const searchFoot = el('div', 'row spaced');
-  const searchTestBtn = button('测试搜索接口', async () => {
+  const searchTestBtn = button('⚡ 测试搜索接口（免保存）', async () => {
     const f = form.elements;
-    const res = await api('search/test', 'POST', { searchUrl: f.searchUrl.value.trim(), searchKey: f.searchKey.value.trim() });
-    toast('搜索接口可用，返回 ' + res.count + ' 条结果（' + res.durationMs + ' ms）');
-  }, 'sm');
+    try {
+      const res = await api('search/test', 'POST', { searchUrl: f.searchUrl.value.trim(), searchKey: f.searchKey.value.trim() });
+      searchDiag.hidden = false;
+      searchDiag.className = 'notice good';
+      searchDiag.textContent = `✅ 搜索测试通过 · 返回 ${res.count} 条结果 · 耗时 ${res.durationMs} ms` + (res.sampleTitle ? `（示例：${res.sampleTitle}）` : '');
+      toast('搜索接口测试通过（' + res.durationMs + ' ms）');
+    } catch (err) {
+      searchDiag.hidden = false;
+      searchDiag.className = 'notice error';
+      searchDiag.textContent = '❌ 搜索测试失败：' + err.message;
+      throw err;
+    }
+  }, 'soft-primary sm');
   searchFoot.append(field('清除已保存的搜索 API Key', 'clearSearch', false, null, 'checkbox'), searchTestBtn);
-  network.append(hostBox, searchGrid, searchFoot);
+  network.append(hostBox, searchPresetWrap, searchGrid, searchFoot, searchDiag);
   form.append(panel('联网白名单与搜索接口', network));
 
   // --- Section 3: Quota, Timezone & Memory ---

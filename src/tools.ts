@@ -72,6 +72,97 @@ const operatorLabels: Record<string, string> = {
   change: '值变化', eq: '等于', ne: '不等于', gt: '大于', gte: '大于等于', lt: '小于', lte: '小于等于'
 };
 
+export async function externalSearch(
+  env: Env,
+  config: Settings,
+  query: string,
+  overrides?: { searchUrl?: string; searchKey?: string }
+): Promise<Source[]> {
+  const rawUrl = str(overrides?.searchUrl, 2000) || config.searchUrl;
+  if (!rawUrl) throw new Problem('请先填写搜索接口地址');
+  const baseUrl = publicUrl(rawUrl);
+  const host = baseUrl.hostname.toLowerCase();
+  const overrideKey = str(overrides?.searchKey, 4096);
+  let apiKey = overrideKey;
+  if (!apiKey) {
+    const secret = await env.DB.prepare("SELECT value FROM settings WHERE key='search_key'").first<string>('value');
+    if (secret) apiKey = await unseal<string>(env, 'search_key', secret);
+  }
+
+  let res: Response;
+  if (host === 'api.exa.ai') {
+    if (!apiKey) throw new Problem('请填写或在设置中保存 Exa API Key');
+    const endpoint = baseUrl.pathname === '/' ? publicUrl('https://api.exa.ai/search') : baseUrl;
+    res = await remote(endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'x-api-key': apiKey },
+      body: JSON.stringify({ query, type: 'auto', numResults: 5, contents: { highlights: { maxCharacters: 400 } } })
+    }, 12_000);
+  } else if (host === 'api.tavily.com') {
+    if (!apiKey) throw new Problem('请填写或在设置中保存 Tavily API Key');
+    const endpoint = baseUrl.pathname === '/' ? publicUrl('https://api.tavily.com/search') : baseUrl;
+    res = await remote(endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json', Authorization: 'Bearer ' + apiKey },
+      body: JSON.stringify({ query, max_results: 5, search_depth: 'basic' })
+    }, 12_000);
+  } else if (host === 'api.search.brave.com') {
+    if (!apiKey) throw new Problem('请填写或在设置中保存 Brave Search API Key');
+    const target = new URL(baseUrl.href);
+    target.searchParams.set('q', query);
+    target.searchParams.set('count', '5');
+    res = await remote(target, {
+      headers: { Accept: 'application/json', 'X-Subscription-Token': apiKey }
+    }, 12_000);
+  } else {
+    const target = new URL(baseUrl.href);
+    target.searchParams.set('q', query);
+    const headers = new Headers({ Accept: 'application/json' });
+    if (apiKey) headers.set('Authorization', 'Bearer ' + apiKey);
+    res = await remote(target, { headers }, 12_000);
+  }
+
+  const raw = await readText(res.body, 120_000);
+  if (!res.ok) {
+    let detail = '';
+    try {
+      const errObj = dict(JSON.parse(raw));
+      detail = str(errObj.error ?? errObj.message ?? dict(errObj.error).message, 160);
+    } catch { /* ignore */ }
+    throw new Problem('搜索接口返回 HTTP ' + res.status + (detail ? '：' + detail : ''), 502);
+  }
+  let parsed: Record<string, unknown>;
+  try { parsed = dict(JSON.parse(raw)); }
+  catch { throw new Problem('搜索接口响应不是有效 JSON', 502); }
+  const items = Array.isArray(parsed.results)
+    ? parsed.results
+    : Array.isArray(dict(parsed.web).results)
+      ? (dict(parsed.web).results as unknown[])
+      : null;
+  if (!items) throw new Problem('搜索接口需要返回 results 数组', 502);
+
+  const sources: Source[] = [];
+  for (const item of items.slice(0, 6)) {
+    const row = dict(item);
+    const highlights = Array.isArray(row.highlights)
+      ? row.highlights.map(h => str(h, 240)).filter(Boolean).join(' ')
+      : '';
+    const excerpt = str(highlights || row.snippet || row.content || row.summary || row.description || row.text, 400);
+    const pubRaw = str(row.published_at || row.publishedDate || row.published_date || row.page_age, 60);
+    const published = pubRaw ? Date.parse(pubRaw) : NaN;
+    try {
+      const safeUrl = publicUrl(row.url).href;
+      sources.push({
+        title: str(row.title, 180) || new URL(safeUrl).hostname,
+        url: safeUrl,
+        excerpt,
+        published: Number.isFinite(published) ? published : undefined
+      });
+    } catch { /* Skip invalid result URLs. */ }
+  }
+  return sources;
+}
+
 export async function execute(env: Env, config: Settings, task: Definition, previous: string | null) {
   const checkedAt = formatLocalTime(Date.now(), task.schedule.timezone || config.timezone);
   const p = task.params;
@@ -82,9 +173,10 @@ export async function execute(env: Env, config: Settings, task: Definition, prev
     return { text: withTime(text, label), fingerprint, notify: condition === undefined ? fingerprint !== previous : condition && fingerprint !== previous };
   };
   const topic = p.query || task.title;
+  const useExternalSearch = Boolean(config.searchUrl && ((task.type === 'summary' && topic) || (task.type === 'ai' && p.query)));
   const hasNativeSearch = Boolean(config.webSearch && nativeSearchKind(config));
-  const useNativeSummary = task.type === 'summary' && !p.urls.length && !(config.searchUrl && p.query) && hasNativeSearch;
-  const useDefaultFeeds = task.type === 'summary' && !p.urls.length && !(config.searchUrl && p.query) && !useNativeSummary;
+  const useNativeSummary = task.type === 'summary' && !p.urls.length && !useExternalSearch && hasNativeSearch;
+  const useDefaultFeeds = task.type === 'summary' && !p.urls.length && !useExternalSearch && !useNativeSummary;
   const urls = (useDefaultFeeds ? summaryFeeds(topic) : p.urls).map(url => allowedUrl(url, config));
   if (task.type === 'reminder') {
     return simple('⏰ ' + (p.text || task.title), '提醒时间');
@@ -149,28 +241,16 @@ export async function execute(env: Env, config: Settings, task: Definition, prev
       const stars = typeof v.stargazers_count === 'number' ? ' ★' + v.stargazers_count : '';
       return { title: str(v.full_name) + stars, url: link(v.html_url, url), excerpt: str(v.description, 200) };
     });
-  } else if (urls.length || (['summary', 'ai'].includes(task.type) && p.query && config.searchUrl)) {
+  } else if (urls.length || useExternalSearch) {
     const readings = await Promise.allSettled(urls.map(url => sourcesFrom(url, task.type === 'rss')));
     const perFeed = task.type === 'summary' && urls.length > 1 ? 3 : 5;
     sources = readings.flatMap(entry => entry.status === 'fulfilled' ? entry.value.slice(0, perFeed) : []);
-    if (readings.length && readings.every(entry => entry.status === 'rejected') && !(config.searchUrl && p.query)) {
+    if (readings.length && readings.every(entry => entry.status === 'rejected') && !useExternalSearch) {
       throw new Problem('读取来源失败：' + (readings[0] as PromiseRejectedResult).reason.message, 502);
     }
-    if (['summary', 'ai'].includes(task.type) && p.query && config.searchUrl) {
-      const url = publicUrl(config.searchUrl);
-      url.searchParams.set('q', p.query);
-      const secret = await env.DB.prepare("SELECT value FROM settings WHERE key='search_key'").first<string>('value');
-      const headers = new Headers({ Accept: 'application/json' });
-      if (secret) headers.set('Authorization', 'Bearer ' + await unseal<string>(env, 'search_key', secret));
-      const res = await remote(url, { headers });
-      if (!res.ok) { void res.body?.cancel().catch(() => {}); throw new Problem('搜索接口返回 HTTP ' + res.status, 502); }
-      const result = dict(JSON.parse(await readText(res.body, 80_000)));
-      if (!Array.isArray(result.results)) throw new Problem('搜索接口需要返回 results 数组', 502);
-      for (const item of result.results.slice(0, 5)) {
-        const row = dict(item);
-        try { sources.push({ title: str(row.title, 180), url: publicUrl(row.url).href, excerpt: str(row.snippet, 300), published: Date.parse(str(row.published_at)) }); }
-        catch { /* Skip invalid result URLs. */ }
-      }
+    if (useExternalSearch) {
+      const searchQuery = task.type === 'summary' ? topic : p.query;
+      sources.push(...await externalSearch(env, config, searchQuery));
     }
   }
   if (task.type === 'ai') {

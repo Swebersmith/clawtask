@@ -7,7 +7,7 @@ import type { Env } from '../src/core.ts';
 import { changeTask, confirm, history, proposeDeletion, runMessages, saveTask, tasks, tick } from '../src/tasks.ts';
 import { chat, chatRich, memoryRows, parseTaskDraft, RECENT_DIALOG_KEY, storeMemory } from '../src/chat.ts';
 import { filterAndRankModels, listRemoteModels, model, modelWithSearch, nativeSearchKind } from '../src/model.ts';
-import { execute, feed } from '../src/tools.ts';
+import { execute, externalSearch, feed } from '../src/tools.ts';
 
 function environment() {
   const sql = new DatabaseSync(':memory:');
@@ -486,5 +486,51 @@ test('native web search supports Gemini google_search, Groq browser_search, live
     const sumRes = await execute(env, groqCfg, sumDef, null);
     assert.match(sumRes.text, /黄金价格今日小幅上涨/);
     assert.match(sumRes.text, /https:\/\/gold\.example\.org\/price/);
+  } finally { globalThis.fetch = original; }
+});
+
+test('externalSearch supports Exa POST x-api-key highlights and integrates with chat search', async () => {
+  const { env } = environment(), baseCfg = await settings(env.DB);
+  const sealedSearchKey = await seal(env, 'search_key', 'exa-secret-key');
+  await env.DB.prepare("INSERT INTO settings VALUES('search_key',?)").bind(sealedSearchKey).run();
+  const cfg = { ...baseCfg, searchUrl: 'https://api.exa.ai/search' };
+
+  const original = globalThis.fetch;
+  try {
+    globalThis.fetch = async (input, init) => {
+      assert.equal(String(input), 'https://api.exa.ai/search');
+      assert.equal(init?.method, 'POST');
+      const headers = new Headers(init?.headers);
+      assert.equal(headers.get('x-api-key'), 'exa-secret-key');
+      const bodyObj = JSON.parse(String(init?.body || '{}'));
+      assert.equal(bodyObj.query, 'latest AI models');
+      assert.equal(bodyObj.type, 'auto');
+      return Response.json({
+        results: [
+          {
+            title: 'Exa AI Report',
+            url: 'https://exa-report.example.org/2026',
+            publishedDate: '2026-11-30T00:00:00.000Z',
+            highlights: ['New AI models achieved major speed gains.']
+          }
+        ]
+      });
+    };
+    const results = await externalSearch(env, cfg, 'latest AI models');
+    assert.equal(results.length, 1);
+    assert.equal(results[0].title, 'Exa AI Report');
+    assert.equal(results[0].url, 'https://exa-report.example.org/2026');
+    assert.match(results[0].excerpt, /major speed gains/);
+
+    // Verify chat uses Exa search results and summarizes with AI
+    env.AI = {
+      run: async (_name: string, payload: any) => payload.response_format
+        ? { response: { action: 'search', query: 'latest AI models' } }
+        : { response: '• 新一代 AI 模型在速度上取得重大突破 [1]。' }
+    } as unknown as Ai;
+    const reply = await chat(env, cfg, 'web', '查一下最新 AI 模型进展');
+    assert.match(reply, /联网查询结果/);
+    assert.match(reply, /Exa AI Report/);
+    assert.match(reply, /https:\/\/exa-report\.example\.org\/2026/);
   } finally { globalThis.fetch = original; }
 });

@@ -1,9 +1,10 @@
-import { audit, body, builtinHosts, day, dict, editSettings, equal, int, isUrlAllowed, json, Problem, publicUrl, readText, remote, reserve, seal, secretIssue, secretStatus, sessionSignature, settings, str, unseal } from './core.ts';
+import { audit, body, builtinHosts, day, dict, editSettings, equal, int, isUrlAllowed, json, Problem, publicUrl, reserve, seal, secretIssue, secretStatus, sessionSignature, settings, str } from './core.ts';
 import type { Env, Settings } from './core.ts';
 import { chatRich, memoryRows, parseTaskDraft, storeMemory } from './chat.ts';
 import type { ChatTurn } from './chat.ts';
 import { listRemoteModels, model } from './model.ts';
 import { changeTask, confirm, history, proposeDeletion, prune, saveTask, tasks, tick } from './tasks.ts';
+import { externalSearch } from './tools.ts';
 import { WeChat, wechatCall } from './wechat.ts';
 
 export { WeChat };
@@ -240,27 +241,12 @@ async function api(request: Request, env: Env, url: URL) {
   }
   if (path === '/api/search/test' && method === 'POST') {
     const data = await body(request).catch(() => ({} as Record<string, unknown>));
-    const rawUrl = str(data.searchUrl, 2000) || config.searchUrl;
-    if (!rawUrl) throw new Problem('请先填写搜索 GET 地址');
-    const targetUrl = publicUrl(rawUrl);
-    targetUrl.searchParams.set('q', str(data.query, 80) || 'AI');
-    const overrideKey = str(data.searchKey, 4096);
-    const headers = new Headers({ Accept: 'application/json' });
-    if (overrideKey) {
-      headers.set('Authorization', 'Bearer ' + overrideKey);
-    } else {
-      const secret = await env.DB.prepare("SELECT value FROM settings WHERE key='search_key'").first<string>('value');
-      if (secret) headers.set('Authorization', 'Bearer ' + await unseal<string>(env, 'search_key', secret));
-    }
     const started = Date.now();
-    const res = await remote(targetUrl, { headers }, 10_000);
-    const raw = await readText(res.body, 80_000);
-    if (!res.ok) throw new Problem('搜索接口返回 HTTP ' + res.status, 502);
-    let parsed: Record<string, unknown>;
-    try { parsed = dict(JSON.parse(raw)); } catch { throw new Problem('搜索接口响应不是有效 JSON', 502); }
-    if (!Array.isArray(parsed.results)) throw new Problem('搜索接口响应缺少 results 数组', 502);
-    const first = parsed.results.length ? dict(parsed.results[0]) : {};
-    return json({ ok: true, count: parsed.results.length, durationMs: Date.now() - started, sampleTitle: str(first.title, 120) });
+    const sources = await externalSearch(env, config, str(data.query, 80) || 'AI news', {
+      searchUrl: str(data.searchUrl, 2000) || undefined,
+      searchKey: str(data.searchKey, 4096) || undefined
+    });
+    return json({ ok: true, count: sources.length, durationMs: Date.now() - started, sampleTitle: sources[0]?.title || '' });
   }
   if (path === '/api/memory' && method === 'GET') return json(await memoryRows(env, 200));
   if (path === '/api/memory' && method === 'PUT') {

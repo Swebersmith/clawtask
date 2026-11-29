@@ -1,7 +1,8 @@
-import { audit, describeSchedule, dict, formatLocalTime, isUrlAllowed, newsFeed, Problem, publicUrl, readText, remote, str, taskTypeLabels, unseal } from './core.ts';
+import { audit, describeSchedule, dict, formatLocalTime, isUrlAllowed, newsFeed, Problem, publicUrl, str, taskTypeLabels } from './core.ts';
 import type { Definition, Env, Schedule, Settings, TaskType } from './core.ts';
 import { model, modelWithSearch, nativeSearchKind } from './model.ts';
 import { changeTask, confirm, findTask, history, proposeDeletion, saveTask, tasks } from './tasks.ts';
+import { externalSearch } from './tools.ts';
 
 export interface ChatTurn {
   role: 'user' | 'assistant';
@@ -487,30 +488,8 @@ export async function chatRich(
     case 'search': {
       const query = str(response.query, 300) || prompt;
       const checkedAt = format(Date.now());
-      if (nativeSearch) {
-        const searchSystem = '你是 ClawTask 的实时联网助手，请使用内置联网搜索核查最新信息后，用清晰、精炼的简体中文回答用户问题（优先使用短段落或「• 」项目符号，突出关键事实与时间）。不要编造未查到的链接。';
-        const res = await modelWithSearch(env, config, searchSystem, `当前本地时间：${checkedAt}（${config.timezone}）\n用户问题：${prompt}\n建议检索关键词：${query}`);
-        const listing = res.sources.length
-          ? '\n\n📎 参考来源\n' + res.sources.map((s, i) => `[${i + 1}] ${s.title}\n${s.url}`).join('\n')
-          : '';
-        chatResult = { reply: `🌐 联网查询结果\n\n${res.text.slice(0, 3000)}${listing}\n\n🕒 检索时间：${checkedAt}`, action: 'search' };
-        break;
-      }
       if (config.searchUrl) {
-        const url = publicUrl(config.searchUrl);
-        url.searchParams.set('q', query);
-        const secret = await env.DB.prepare("SELECT value FROM settings WHERE key='search_key'").first<string>('value');
-        const headers = new Headers({ Accept: 'application/json' });
-        if (secret) headers.set('Authorization', 'Bearer ' + await unseal<string>(env, 'search_key', secret));
-        const res = await remote(url, { headers }, 10_000);
-        if (!res.ok) { void res.body?.cancel().catch(() => {}); throw new Problem('搜索接口返回 HTTP ' + res.status, 502); }
-        const parsed = dict(JSON.parse(await readText(res.body, 80_000)));
-        const rawResults = Array.isArray(parsed.results) ? parsed.results.slice(0, 5) : [];
-        const sources = rawResults.flatMap(item => {
-          const row = dict(item);
-          try { return [{ title: str(row.title, 180), url: publicUrl(row.url).href, excerpt: str(row.snippet, 300) }]; }
-          catch { return []; }
-        });
+        const sources = await externalSearch(env, config, query);
         if (!sources.length) {
           chatResult = { reply: '🌐 未通过搜索接口查到相关公开资料，请换个关键词试试。', action: 'search' };
           break;
@@ -522,8 +501,17 @@ export async function chatRich(
         chatResult = { reply: `🌐 联网查询结果\n\n${summary.slice(0, 2600)}${listing}\n\n🕒 检索时间：${checkedAt}`, action: 'search' };
         break;
       }
+      if (nativeSearch) {
+        const searchSystem = '你是 ClawTask 的实时联网助手，请使用内置联网搜索核查最新信息后，用清晰、精炼的简体中文回答用户问题（优先使用短段落或「• 」项目符号，突出关键事实与时间）。不要编造未查到的链接。';
+        const res = await modelWithSearch(env, config, searchSystem, `当前本地时间：${checkedAt}（${config.timezone}）\n用户问题：${prompt}\n建议检索关键词：${query}`);
+        const listing = res.sources.length
+          ? '\n\n📎 参考来源\n' + res.sources.map((s, i) => `[${i + 1}] ${s.title}\n${s.url}`).join('\n')
+          : '';
+        chatResult = { reply: `🌐 联网查询结果\n\n${res.text.slice(0, 3000)}${listing}\n\n🕒 检索时间：${checkedAt}`, action: 'search' };
+        break;
+      }
       chatResult = {
-        reply: '🌐 当前模型暂未启用联网搜索。\n\n你可以在「模型与设置」中开启 **「启用模型自带联网搜索」**，并使用支持内置搜索的模型（如 GroqCloud 的 `openai/gpt-oss-120b`、`openai/gpt-oss-20b`，或 Google Gemini、通义千问、智谱 GLM、OpenRouter），或者配置外部搜索接口。',
+        reply: '🌐 当前暂未启用联网搜索。\n\n你可以在「模型与设置」中配置 **Exa / Tavily / Brave** 搜索接口，或开启 **「启用模型自带联网搜索」**（支持 Groq `openai/gpt-oss-120b`、Google Gemini 等）。',
         action: 'reply'
       };
       break;
