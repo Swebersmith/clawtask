@@ -6,7 +6,7 @@ import { definition, describeSchedule, editSettings, engineeringFeed, newsFeed, 
 import type { Env } from '../src/core.ts';
 import { changeTask, confirm, history, proposeDeletion, runMessages, saveTask, tasks, tick } from '../src/tasks.ts';
 import { chat, chatRich, memoryRows, parseTaskDraft, RECENT_DIALOG_KEY, storeMemory } from '../src/chat.ts';
-import { filterAndRankModels, listRemoteModels, model } from '../src/model.ts';
+import { filterAndRankModels, listRemoteModels, model, modelWithSearch, nativeSearchKind } from '../src/model.ts';
 import { execute, feed } from '../src/tools.ts';
 
 function environment() {
@@ -404,4 +404,87 @@ test('expanded long-term memory supports batch remember, auto memorize, rolling 
   await execute(env, cfg, def, null);
   assert.match(seenInput, /机械工程师/);
   assert.match(seenInput, /回答要简洁/);
+});
+
+test('native web search supports Gemini google_search, Groq browser_search, live chat search, and scheduled summary', async () => {
+  const { env } = environment(), baseCfg = await settings(env.DB);
+  assert.equal(nativeSearchKind({ provider: 'workers', baseUrl: '', model: '@cf/meta/llama-3.3-70b-instruct-fp8-fast' }), null);
+  assert.equal(nativeSearchKind({ provider: 'custom', baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai', model: 'gemini-3.5-flash' }), 'gemini');
+  assert.equal(nativeSearchKind({ provider: 'custom', baseUrl: 'https://api.groq.com/openai/v1', model: 'openai/gpt-oss-120b' }), 'groq');
+  assert.equal(nativeSearchKind({ provider: 'custom', baseUrl: 'https://api.groq.com/openai/v1', model: 'qwen/qwen3.8-27b' }), null);
+  assert.equal(nativeSearchKind({ provider: 'custom', baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1', model: 'qwen-plus' }), 'dashscope');
+
+  const sealedKey = await seal(env, 'model_key', 'test-api-key');
+  await env.DB.prepare("INSERT INTO settings VALUES('model_key',?)").bind(sealedKey).run();
+
+  const original = globalThis.fetch;
+  try {
+    // 1. Test Gemini native generateContent + google_search + groundingChunks extraction
+    const geminiCfg = { ...baseCfg, provider: 'custom' as const, baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai', model: 'gemini-3.5-flash', webSearch: true };
+    globalThis.fetch = async (input, init) => {
+      const href = String(input);
+      assert.match(href, /generativelanguage\.googleapis\.com\/v1beta\/models\/gemini-3\.5-flash:generateContent/);
+      const bodyObj = JSON.parse(String(init?.body || '{}'));
+      assert.deepEqual(bodyObj.tools, [{ google_search: {} }]);
+      return Response.json({
+        candidates: [{
+          content: { parts: [{ text: '• 今日 AI 行业发布新模型。' }] },
+          groundingMetadata: { groundingChunks: [{ web: { title: 'Tech News', uri: 'https://technews.example.org/ai' } }] }
+        }],
+        usageMetadata: { promptTokenCount: 20, candidatesTokenCount: 15 }
+      });
+    };
+    const gemRes = await modelWithSearch(env, geminiCfg, 'system', '今天有什么 AI 新闻');
+    assert.equal(gemRes.usedSearch, true);
+    assert.equal(gemRes.provider, 'gemini');
+    assert.match(gemRes.text, /今日 AI 行业/);
+    assert.deepEqual(gemRes.sources, [{ title: 'Tech News', url: 'https://technews.example.org/ai' }]);
+
+    // 2. Test Groq browser_search in two-step live chat + citation cleanup
+    const groqCfg = { ...baseCfg, provider: 'custom' as const, baseUrl: 'https://api.groq.com/openai/v1', model: 'openai/gpt-oss-120b', webSearch: true };
+    let step = 0;
+    globalThis.fetch = async (_input, init) => {
+      step++;
+      const bodyObj = JSON.parse(String(init?.body || '{}'));
+      if (step === 1) {
+        // Step 1: JSON router returns search action
+        assert.deepEqual(bodyObj.response_format, { type: 'json_object' });
+        return Response.json({ choices: [{ message: { content: JSON.stringify({ action: 'search', query: '今日上海天气' }) } }] });
+      }
+      // Step 2: Native browser_search without response_format
+      assert.equal(bodyObj.response_format, undefined);
+      assert.deepEqual(bodyObj.tools, [{ type: 'browser_search' }]);
+      return Response.json({
+        choices: [{
+          message: {
+            content: '今天上海晴转多云，气温 12°C–18°C【1†L2-L3】。',
+            executed_tools: [{ search_results: { results: [{ title: '上海天气预报', url: 'https://weather.example.org/shanghai' }] } }]
+          }
+        }]
+      });
+    };
+    const chatReply = await chat(env, groqCfg, 'web', '今天上海天气怎么样？');
+    assert.equal(step, 2);
+    assert.match(chatReply, /联网查询结果/);
+    assert.match(chatReply, /12°C–18°C。/); // 【1†L2-L3】 cleaned up!
+    assert.match(chatReply, /https:\/\/weather\.example\.org\/shanghai/);
+
+    // 3. Test scheduled summary uses native search automatically when enabled
+    globalThis.fetch = async (_input, init) => {
+      const bodyObj = JSON.parse(String(init?.body || '{}'));
+      assert.deepEqual(bodyObj.tools, [{ type: 'browser_search' }]);
+      return Response.json({
+        choices: [{
+          message: {
+            content: '• 黄金价格今日小幅上涨。',
+            executed_tools: [{ search_results: { results: [{ title: '金价行情', url: 'https://gold.example.org/price' }] } }]
+          }
+        }]
+      });
+    };
+    const sumDef = definition({ title: '黄金日报', type: 'summary', schedule: { type: 'cron', expression: '0 8 * * *' }, params: { query: '今日国际黄金价格' } }, groqCfg);
+    const sumRes = await execute(env, groqCfg, sumDef, null);
+    assert.match(sumRes.text, /黄金价格今日小幅上涨/);
+    assert.match(sumRes.text, /https:\/\/gold\.example\.org\/price/);
+  } finally { globalThis.fetch = original; }
 });

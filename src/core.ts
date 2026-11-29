@@ -43,6 +43,7 @@ export interface Settings {
   system: string;
   hosts: string[];
   searchUrl: string;
+  webSearch: boolean;
   memory: boolean;
   poll: boolean;
   runs: number;
@@ -52,7 +53,7 @@ export interface Settings {
 }
 const defaults: Settings = {
   timezone: 'Asia/Shanghai', model: '@cf/meta/llama-3.3-70b-instruct-fp8-fast', provider: 'workers', baseUrl: '',
-  maxTokens: 768, temperature: 0.2, system: '', hosts: [], searchUrl: '', memory: true, poll: true,
+  maxTokens: 768, temperature: 0.2, system: '', hosts: [], searchUrl: '', webSearch: true, memory: true, poll: true,
   runs: 60, calls: 25, polls: 1440, contextHours: 0
 };
 
@@ -112,7 +113,7 @@ export function editSettings(input: unknown, old: Settings): Settings {
   if (result.searchUrl) publicUrl(result.searchUrl);
   if (!Array.isArray(result.hosts) || result.hosts.length > 30) throw new Problem('最多批准 30 个域名');
   result.hosts = [...new Set(result.hosts.map(host => normalizeHost(host)))];
-  if (typeof result.memory !== 'boolean' || typeof result.poll !== 'boolean') throw new Problem('无效的开关配置');
+  if (typeof result.memory !== 'boolean' || typeof result.poll !== 'boolean' || typeof result.webSearch !== 'boolean') throw new Problem('无效的开关配置');
   result.system = str(result.system, 1200);
   result.temperature = typeof result.temperature === 'number' && result.temperature >= 0 && result.temperature <= 2 ? result.temperature : old.temperature;
   for (const [name, lower, upper] of [

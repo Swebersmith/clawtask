@@ -101,11 +101,11 @@ const providerPresets = [
 ];
 
 const chatStarters = [
+  { title: '🌐 实时联网查询', desc: '直接调用模型自带联网搜索核查最新动态', prompt: '帮我联网查一下今天最新的 AI 行业重大新闻' },
   { title: '📰 每日 AI 热点早报', desc: '每天早上 8 点抓取并总结最新 AI 资讯', prompt: '每天早上 8 点给我总结最新 AI 新闻' },
   { title: '🤖 AI 每日英语学习', desc: '任意 AI 生成任务：每天推送高频词和例句', prompt: '每天早上 9 点给我生成 5 个实用职场英语高频表达，并附简短例句和中文解释' },
   { title: '⏰ 倒计时定时提醒', desc: '支持相对时间：几分钟/几小时后提醒', prompt: '15 分钟后提醒我起身活动并喝一杯水' },
   { title: '🚀 GitHub 版本追踪', desc: '自动监听开源项目 Release 新版本', prompt: '每 30 分钟检查 openai/openai-node 是否有新版本发布' },
-  { title: '🌐 网站状态监控', desc: '直接粘贴 HTTPS 网址自动建任务并批准域名', prompt: '每 15 分钟监控 https://www.cloudflare.com 的访问状态，异常时通知我' },
   { title: '📋 查看全部定时任务', desc: '列出当前任务状态与下次执行时间', prompt: '查看我的所有定时任务' }
 ];
 
@@ -1734,6 +1734,29 @@ async function settingsPage(target) {
     }
   }, 'soft-primary');
 
+  const webSearchField = field('🌐 启用模型自带联网搜索（对话实时查资料 & 定时资讯/AI 任务自动联网）', 'webSearch', config.webSearch ?? true, null, 'checkbox');
+  const webSearchStatus = el('div', 'notice info');
+
+  const describeNativeSearch = (provider, baseUrl, modelName, enabled) => {
+    if (!enabled) return { cls: 'notice', text: '⚪ 模型自带联网搜索已关闭（将仅使用 RSS / 白名单网址或外部搜索接口）。' };
+    if (provider !== 'custom') return { cls: 'notice', text: '⚪ Cloudflare Workers AI 不提供内置网页搜索；切换为 GroqCloud / Gemini / 通义千问 / 智谱 / OpenRouter 即可开启原生联网。' };
+    let host = '';
+    try { host = new URL(baseUrl).hostname.toLowerCase(); } catch { host = ''; }
+    if (host === 'generativelanguage.googleapis.com') {
+      return { cls: 'notice good', text: '✅ 已就绪：将自动通过 Google Gemini 原生 Google Search 进行实时联网并附带参考链接。' };
+    }
+    if (host === 'api.groq.com') {
+      if (/(?:gpt-oss|compound)/i.test(modelName)) {
+        return { cls: 'notice good', text: '✅ 已就绪：' + modelName + ' 支持 Groq 内置 browser_search 实时网页搜索。' };
+      }
+      return { cls: 'notice warn', text: 'ℹ️ 当前 Groq 模型（' + (modelName || '未填') + '）不含内置网页搜索；切换为 openai/gpt-oss-120b 或 openai/gpt-oss-20b 即可启用 Groq 免费内置联网！' };
+    }
+    if (host === 'dashscope.aliyuncs.com') return { cls: 'notice good', text: '✅ 已就绪：将自动启用通义千问原生联网搜索（enable_search）。' };
+    if (host === 'open.bigmodel.cn') return { cls: 'notice good', text: '✅ 已就绪：将自动启用智谱 GLM 原生联网搜索（web_search）。' };
+    if (host === 'openrouter.ai') return { cls: 'notice good', text: '✅ 已就绪：将自动启用 OpenRouter 联网插件（web）。' };
+    return { cls: 'notice', text: '⚪ 当前接口未识别到原生联网参数；如需全网搜索可切换上述支持联网的模型，或在下方填写外部搜索接口。' };
+  };
+
   const syncApiUi = () => {
     const f = form.elements;
     const isCustom = f.provider.value === 'custom';
@@ -1741,6 +1764,10 @@ async function settingsPage(target) {
     modelKeyField.hidden = !isCustom;
     clearModelField.hidden = !isCustom || !config.modelKeySet;
     fetchModelsBtn.hidden = !isCustom;
+
+    const ns = describeNativeSearch(f.provider.value, f.baseUrl.value.trim(), f.model.value.trim(), f.webSearch.checked);
+    webSearchStatus.className = ns.cls;
+    webSearchStatus.textContent = ns.text;
 
     const hasCreds = !isCustom || (Boolean(f.baseUrl.value.trim()) && (Boolean(f.modelKey.value.trim()) || config.modelKeySet));
     const hasModel = Boolean(f.model.value.trim());
@@ -1799,7 +1826,7 @@ async function settingsPage(target) {
   advStack.append(advGrid, field('自定义系统提示词（补充回答风格与偏好）', 'system', config.system, null, 'textarea'));
   advanced.append(advStack);
 
-  aiPanel.append(stepper, presetWrap, credGrid, keyGrid, modelWrap, testActionRow, diagBox, advanced);
+  aiPanel.append(stepper, presetWrap, credGrid, keyGrid, modelWrap, webSearchField, webSearchStatus, testActionRow, diagBox, advanced);
   form.append(panel('AI 模型接入向导', aiPanel));
 
   // --- Section 2: Network, Approved Hosts & Search API ---
@@ -1908,7 +1935,7 @@ async function settingsPage(target) {
       const data = {};
       for (const key of ['provider', 'model', 'baseUrl', 'system', 'searchUrl', 'timezone']) data[key] = f[key].value;
       for (const key of ['maxTokens', 'temperature', 'runs', 'calls', 'polls', 'contextHours']) data[key] = Number(f[key].value);
-      for (const key of ['poll', 'memory']) data[key] = f[key].checked;
+      for (const key of ['poll', 'memory', 'webSearch']) data[key] = f[key].checked;
       data.hosts = hostsList;
       data.modelKey = f.clearModel.checked ? null : f.modelKey.value;
       data.searchKey = f.clearSearch.checked ? null : f.searchKey.value;
