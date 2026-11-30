@@ -694,3 +694,38 @@ test('chat cancel_runs cancels other queued runs and provides queuedRuns + lastU
   assert.equal(runs.filter(r => r.status === 'queued').length, 1);
   assert.equal(runs.filter(r => r.status === 'cancelled').length, 2);
 });
+
+test('chat check action and fake please-wait recovery fetch live HaoBIT notices immediately', async () => {
+  const { env } = environment(), cfg = await settings(env.DB);
+  const task = await saveTask(env.DB, cfg, {
+    title: 'HaoBIT 校园通知监控',
+    type: 'haobit',
+    schedule: { type: 'interval', minutes: 10 },
+    params: { sources: ['教务部'] }
+  });
+
+  const original = globalThis.fetch;
+  globalThis.fetch = async input => {
+    const href = String(input);
+    if (href.includes('notices.json')) {
+      return Response.json([
+        { title: '关于期末考试安排的通知', link: 'https://jwb.bit.edu.cn/exam.htm', date: '2026-11-30T10:00:00.000Z', source: '教务部' }
+      ]);
+    }
+    if (href.includes('feed.rss')) return new Response('<rss><channel></channel></rss>');
+    return new Response('', { status: 404 });
+  };
+  try {
+    // Case 1: Model properly calls check action
+    env.AI = { run: async () => ({ response: { action: 'check', id: task.id } }) } as unknown as Ai;
+    const r1 = await chat(env, cfg, 'wx:owner', '看一下有什么新通知');
+    assert.match(r1, /最新通知/);
+    assert.match(r1, /期末考试安排/);
+
+    // Case 2: Model hallucinates a fake "正在为您检查...请稍候..." reply -> auto-recovered live!
+    env.AI = { run: async () => ({ response: { action: 'reply', reply: `正在为您检查 HaoBIT 校园通知监控（ID: ${task.id}）的最新消息，请稍候...` } }) } as unknown as Ai;
+    const r2 = await chat(env, cfg, 'wx:owner', '看一下有什么新通知');
+    assert.match(r2, /最新通知/);
+    assert.match(r2, /期末考试安排/);
+  } finally { globalThis.fetch = original; }
+});

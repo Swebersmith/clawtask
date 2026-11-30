@@ -2,7 +2,7 @@ import { audit, describeSchedule, dict, formatLocalTime, isUrlAllowed, newsFeed,
 import type { Definition, Env, Schedule, Settings, TaskType } from './core.ts';
 import { model, modelWithSearch, nativeSearchKind } from './model.ts';
 import { cancelQueuedRuns, changeTask, confirm, findTask, history, proposeDeletion, saveTask, tasks } from './tasks.ts';
-import { externalSearch, resolveHaobitSourceNames } from './tools.ts';
+import { externalSearch, previewHaobitTask, resolveHaobitSourceNames } from './tools.ts';
 
 export interface ChatTurn {
   role: 'user' | 'assistant';
@@ -74,6 +74,7 @@ const tools = [
   'create: {task: {title,type,schedule,params,notify?,retries?}, memorize?: [{key,value}]} 或批量创建 {tasks: [最多5个任务对象]}',
   'update: {id,task: 部分修改字段，schedule 和 params 可各自只提供变化字段}',
   'pause|resume|run: {id} 或批量 {ids:任务 ID 数组} 或 {all:true}（支持单个、多个或全部任务；注意：用户只说「执行一下」且未说「全部/都」时，严禁擅自用 all:true！）',
+  'check: {id}（立即实时拉取指定 HaoBIT 通知任务的最新通知并当场返回结果；当用户问「看一下有什么新通知」「看看最新通知」时优先使用此工具，无需排队等待）',
   'cancel_runs: {id?, keepId?}（取消/撤回已排队尚未执行的任务：不传参数取消全部排队；传 id 取消该任务排队；传 keepId 取消除 keepId 以外的其他排队，适合「停下来，只执行上面那个」）',
   'info|history: {id}',
   'delete: {ids:任务 ID 数组}',
@@ -88,7 +89,8 @@ const policy = '你是 ClawTask 的智能任务助手，使用简体中文。请
   '\n你既能正常聊天、解答关于 ClawTask 功能与用法的任何问题，也能根据自然语言创建和管理任意定时或单次任务。' +
   '当用户提问、咨询支持哪些任务、闲聊、或需要你先追问补充信息时，务必返回 {"action":"reply","reply":"清晰友好、排版整洁的简体中文回答"}，不要发明其他 action 名称。' +
   '当用户明确要求记住信息，或在对话中表达内容偏好（如「希望多一些科技相关的内容」）时，若对应有正在讨论的资讯/AI 任务可顺带 update 它的主题，或使用 remember / memorize 记录偏好，绝不要去执行无关任务。' +
-  '操作已有任务时必须引用 tasks 中实际给出的 ID。遇到模糊指代（如「执行一下」「改一下上面那个」「停下来，只跑刚才那个」）时，结合 queuedRuns、lastUpdatedTask 和最近对话自行判断目标任务：如果上下文明确指向某一个任务就只操作那一个，绝不要误用 all:true；如果实在无法确定是哪一个，请用 reply 礼貌追问用户。绝不虚假声称已执行操作。' +
+  '操作已有任务时必须引用 tasks 中实际给出的 ID。遇到模糊指代（如「执行一下」「改一下上面那个」「停下来，只跑刚才那个」）时，结合 queuedRuns、lastUpdatedTask 和最近对话自行判断目标任务：如果上下文明确指向某一个任务就只操作那一个，绝不要误用 all:true；如果实在无法确定是哪一个，请用 reply 礼貌追问用户。' +
+  '严禁在 reply 里假装「正在为您检查」「请稍候」「马上查询」或把任务 UUID 写给用户看！发出 reply 就代表本轮已结束、不会有后续消息自动送达；想查看通知请直接调用 check（HaoBIT 实时查）或 history（查历史结果）或 run（入队执行）。绝不虚假声称已执行操作。' +
   '\n工具列表（action 只能取以下枚举值之一）\n' + tools +
   '\n任务 type 枚举与选择规则：\n' +
   '- reminder：纯文本提醒（喝水、吃药、开会、打卡、倒计时提醒等），params.text 填提醒内容。\n' +
@@ -114,17 +116,20 @@ const clockChange = /\d{1,2}[:：]\d{2}|[\d零〇一二两三四五六七八九�
 const scheduleChange = /每天|每日|每周|每月|每年|每隔|间隔|工作日|周[一二三四五六日天末]|(?:今天|明天|后天)(?:执行|运行|提醒)|时区|(?:\d|[一二三四五六七八九十]+)[月号日年]|\d\s*(?:分钟|小时|天|周)|\bcron\b/i;
 
 const intentGuards: Record<string, RegExp> = {
-  run: /执行|运行|跑|立刻|马上|立即|触发|测试|试试|重新发|发一次|发一遍|看看效果|\brun\b/i,
+  run: /执行|运行|跑|立刻|马上|立即|触发|测试|试试|重新发|发一次|发一遍|看|查|检查|更新|刷新|同步|拉取|获取|通知|\brun\b/i,
   delete: /删|移除|去掉|清空|清除|取消(?:这|该|第|全部|所有|任务)|不要(?:这|该|第)|\bdelete\b/i,
   pause: /停|先别|关闭|关掉|\bpause\b/i,
   resume: /恢复|开启|启用|打开|重启|继续|\bresume\b/i,
   cancel_runs: /停|撤回|取消|别执行|别跑|不要执行|只要|只需|只执行|\bcancel\b/i
 };
+const allScopeCue = /全部|所有|都|每个|全/;
 
 function filterReplayedActions(actions: Record<string, unknown>[], prompt: string): Record<string, unknown>[] {
-  // Only filter out clearly replayed destructive/side-effect actions that have zero cue in the current prompt
   return actions.filter(item => {
     const act = str(item.action, 30);
+    if (item.all === true && ['run', 'pause', 'resume'].includes(act) && !allScopeCue.test(prompt)) {
+      return false;
+    }
     const guard = intentGuards[act];
     return !guard || guard.test(prompt);
   });
@@ -530,6 +535,25 @@ export async function chatRich(
         if (skipped.length) lines.push(`⚠️ ${skipped.length} 个任务未变更（${[...new Set(skipped)].join('；')}）`);
         return { reply: lines.join('\n') || '没有任务状态发生变更。', action: operation };
       }
+      case 'check': {
+        const targetRow = id ? await findTask(env.DB, id) : rows.find(r => r.definition.type === 'haobit');
+        if (!targetRow) throw new Problem('找不到可实时检查的通知监控任务');
+        const def: Definition = typeof targetRow.definition === 'string'
+          ? JSON.parse(targetRow.definition) as Definition
+          : targetRow.definition;
+        if (def.type === 'haobit') {
+          return { reply: await previewHaobitTask(currentConfig, def), action: 'check' };
+        }
+        const runs = await history(env.DB, targetRow.id, 1);
+        if (runs.length) {
+          return {
+            reply: `🕒 「${targetRow.title}」最近一次结果（${format(runs[0].scheduled_at as number)}）：\n\n${str(runs[0].result ?? runs[0].error, 1800)}`,
+            action: 'check'
+          };
+        }
+        await changeTask(env.DB, targetRow.id, 'run');
+        return { reply: `🚀 「${targetRow.title}」暂无历史记录，已加入执行队列，稍后可在执行记录查看结果。`, action: 'run' };
+      }
       case 'cancel_runs': {
         const keepId = str(item.keepId, 50);
         const taskId = str(item.id, 50);
@@ -635,8 +659,18 @@ export async function chatRich(
           action: 'reply'
         };
       }
-      case 'reply':
-        return { reply: extractFallbackReply(item) || '请告诉我你想了解什么，或直接描述你想创建的定时任务。', action: 'reply' };
+      case 'reply': {
+        const text = extractFallbackReply(item) || '请告诉我你想了解什么，或直接描述你想创建的定时任务。';
+        // Recover automatically if model hallucinates "正在检查/请稍候" for an existing HaoBIT task instead of calling check
+        if (/正在(?:为您)?(?:检查|查询|拉取|获取)|请稍[候后]/.test(text)) {
+          const haobitRow = rows.find(r => r.definition.type === 'haobit' && (text.includes(r.id) || text.includes(r.title)))
+            ?? (/通知/.test(prompt) ? rows.find(r => r.definition.type === 'haobit') : undefined);
+          if (haobitRow) {
+            return { reply: await previewHaobitTask(currentConfig, haobitRow.definition), action: 'check' };
+          }
+        }
+        return { reply: text, action: 'reply' };
+      }
       default: {
         const fallback = extractFallbackReply(item);
         if (fallback) return { reply: fallback, action: 'reply' };

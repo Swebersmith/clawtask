@@ -316,6 +316,46 @@ async function fetchBitNoticeBody(urlStr: string): Promise<string> {
   }
 }
 
+export async function previewHaobitTask(config: Settings, task: Definition): Promise<string> {
+  const checkedAt = formatLocalTime(Date.now(), task.schedule.timezone || config.timezone);
+  const tz = task.schedule.timezone || config.timezone;
+  const p = task.params;
+  const selectedSources = (p.sources ?? []).map(s => s.trim()).filter(Boolean);
+  const selectedSet = new Set(selectedSources.map(s => s.toLowerCase()));
+  const keywords = str(p.keywords, 200).split(/[|,，、\s]+/).map(k => k.trim().toLowerCase()).filter(Boolean);
+
+  const allNotices = await fetchHaobitNotices();
+  const matched = allNotices.filter(item => {
+    if (selectedSet.size && !selectedSet.has(item.source.toLowerCase())) return false;
+    if (keywords.length && !keywords.some(k => item.title.toLowerCase().includes(k))) return false;
+    return true;
+  });
+
+  const groupedMap = new Map<string, GroupedHaobitNotice>();
+  for (const item of matched) {
+    const tk = normalizeTitleKey(item.title);
+    const existing = groupedMap.get(tk);
+    if (existing) {
+      if (!existing.sources.includes(item.source)) existing.sources.push(item.source);
+      if (item.dateTs > existing.dateTs) existing.dateTs = item.dateTs;
+    } else {
+      groupedMap.set(tk, { title: item.title, link: item.link, sources: [item.source], dateTs: item.dateTs });
+    }
+  }
+  const grouped = [...groupedMap.values()].sort((a, b) => b.dateTs - a.dateTs);
+  const sourceSummary = selectedSources.join('、') + (keywords.length ? `（关键词：${keywords.join(' / ')}）` : '');
+  const top = grouped.slice(0, 6);
+  if (!top.length) {
+    return `📢 「${task.title}」实时查询\n📌 监控来源：${sourceSummary}\n\nℹ️ 当前暂无符合条件的通知。\n\n🕒 查询时间：${checkedAt}`;
+  }
+  const lines = top.map((n, i) => {
+    const src = n.sources.join(' / ');
+    const dt = n.dateTs ? `🗓️ ${shortDate(n.dateTs, tz)} · ` : '';
+    return `${i + 1}. 【${src}】${n.title}\n   ${dt}${n.link}`;
+  }).join('\n');
+  return `📢 「${task.title}」最新通知（实时拉取前 ${top.length} 条）\n📌 监控来源：${sourceSummary}\n\n${lines}\n\n🕒 查询时间：${checkedAt}`;
+}
+
 async function executeHaobit(env: Env, config: Settings, task: Definition, previous: string | null, checkedAt: string) {
   const p = task.params;
   const tz = task.schedule.timezone || config.timezone;
