@@ -8,6 +8,7 @@ const types = {
   reminder: '定时提醒',
   ai: 'AI 智能任务',
   summary: 'AI 资讯总结',
+  haobit: 'HaoBIT 通知',
   website: '网站监控',
   rss: 'RSS 订阅',
   github: 'GitHub 发布',
@@ -18,6 +19,7 @@ const typeCards = [
   { id: 'reminder', icon: '⏰', label: '定时提醒', hint: '到点发送提醒文案' },
   { id: 'ai', icon: '🤖', label: 'AI 智能任务', hint: '任意 AI 指令生成/分析' },
   { id: 'summary', icon: '📰', label: 'AI 资讯总结', hint: '抓取热点并生成简报' },
+  { id: 'haobit', icon: '📢', label: 'HaoBIT 通知', hint: '北理多来源增量监控' },
   { id: 'website', icon: '🌐', label: '网站监控', hint: '检测站点状态异常' },
   { id: 'rss', icon: '📡', label: 'RSS 订阅', hint: '追踪 RSS/Atom 更新' },
   { id: 'github', icon: '🚀', label: 'GitHub 发布', hint: '监听仓库新 Release' },
@@ -117,6 +119,7 @@ const chatStarters = [
 ];
 
 const taskTemplates = [
+  { label: '📢 HaoBIT 校园通知', def: { title: 'HaoBIT 校园通知监控', type: 'haobit', schedule: { type: 'interval', minutes: 10 }, params: { sources: ['通用', '教务部'], keywords: '', aiExtract: false }, notify: true } },
   { label: '📰 每日 AI 早报', def: { title: '每日 AI 早报', type: 'summary', schedule: { type: 'cron', expression: '0 8 * * *' }, params: { query: 'AI 人工智能最新动态', urls: [] }, notify: true } },
   { label: '⏰ 工作日站会提醒', def: { title: '工作日站会提醒', type: 'reminder', schedule: { type: 'cron', expression: '50 9 * * 1-5' }, params: { text: '10:00 每日站会即将开始，请准备进度同步。' }, notify: true } },
   { label: '🤖 AI 每日英语', def: { title: 'AI 每日英语词汇', type: 'ai', schedule: { type: 'cron', expression: '30 8 * * *' }, params: { text: '请每天生成 5 个实用英语表达，包含中文含义和一个真实场景例句，排版简洁。' }, notify: true } },
@@ -130,6 +133,7 @@ let generation = 0;
 let toastTimer;
 let qrGeneration = 0;
 let cachedSettings = null;
+let cachedHaobitSources = null;
 let liveQuota = null; // { usage, limits, resetAt, updatedAt }
 let quotaPollTimer = null;
 let pendingChatPrompt = '';
@@ -674,6 +678,10 @@ function taskSummaryPreview(def) {
   if (def.type === 'reminder') return p.text ? '💬 ' + p.text : '';
   if (def.type === 'ai') return p.text ? '🤖 ' + p.text : '';
   if (def.type === 'summary') return (p.query ? '📰 ' + p.query : '📰 默认 AI 资讯源') + (p.reminder ? ' · ⏰ 附提醒' : '');
+  if (def.type === 'haobit') {
+    const srcs = (p.sources || []).join('、');
+    return '📢 ' + (srcs || '未选来源') + (p.keywords ? ' · 🔎 ' + p.keywords : '') + (p.aiExtract ? ' · 🤖 AI 提炼' : '');
+  }
   if (def.type === 'github') return p.repo ? '📦 ' + p.repo : '';
   if (def.type === 'github-search') return p.query ? '🔍 ' + p.query : '';
   if (def.type === 'api') return (p.urls?.[0] || '') + (p.path ? ' → ' + p.path : '');
@@ -1231,6 +1239,11 @@ async function editor(task) {
     b.onclick = () => {
       typeHidden.value = item.id;
       for (const [id, btn] of typeButtons) btn.classList.toggle('selected', id === item.id);
+      if (item.id === 'haobit' && !isEdit && form.elements.mode) {
+        form.elements.mode.value = 'interval';
+        form.elements.minutes.value = '10';
+        if (!form.elements.title.value.trim()) form.elements.title.value = 'HaoBIT 校园通知监控';
+      }
       sync();
     };
     typeButtons.set(item.id, b);
@@ -1296,11 +1309,84 @@ async function editor(task) {
   const approveHostsField = field('保存时自动将上述新域名加入白名单', 'approveHosts', true, null, 'checkbox');
   approveHostsField.hidden = true;
 
+  // HaoBIT 66-source Multi-Select Picker
+  const selectedHaobit = new Set(Array.isArray(p.sources) ? p.sources : []);
+  const haobitBox = el('div', 'haobit-picker');
+  const haobitTop = el('div', 'row spaced');
+  haobitTop.append(el('strong', 'small', '📢 选择要监控的 HaoBIT 通知来源（已支持增量去重，仅推送新增）'));
+  const haobitClearBtn = button('清空已选', () => { selectedHaobit.clear(); renderHaobitPicker(); }, 'sm ghost');
+  haobitTop.append(haobitClearBtn);
+  const haobitSelectedRow = el('div', 'host-tags');
+  const haobitSearch = Object.assign(el('input'), { type: 'search', placeholder: '搜索 66 个书院/学院/部门，如 通用、教务、研究生、机械、计算机…' });
+  const haobitGrid = el('div', 'haobit-grid');
+  const haobitKeywordsField = field('关键词过滤（可选）', 'haobitKeywords', p.keywords || '', null, 'text', '多个词用 | 分隔，如 奖学金|选课|保研；留空则推送所选来源全部新通知');
+  const haobitAiExtractField = field('🤖 发现新通知时自动抓取正文并用 AI 提炼要点（面向对象 / 截止时间 / 核心要求）', 'haobitAiExtract', Boolean(p.aiExtract), null, 'checkbox');
+  haobitBox.append(haobitTop, haobitSelectedRow, haobitSearch, haobitGrid, haobitKeywordsField, haobitAiExtractField);
+
+  let haobitLoaded = false;
+  const renderHaobitPicker = () => {
+    haobitSelectedRow.replaceChildren();
+    if (!selectedHaobit.size) {
+      haobitSelectedRow.append(el('span', 'muted small', '尚未选择来源，请从下方点选至少一个来源'));
+    } else {
+      for (const name of selectedHaobit) {
+        const tag = el('span', 'host-tag');
+        tag.append(el('span', '', name));
+        const rm = el('button', '', '×');
+        rm.type = 'button';
+        rm.onclick = () => { selectedHaobit.delete(name); renderHaobitPicker(); };
+        tag.append(rm);
+        haobitSelectedRow.append(tag);
+      }
+    }
+    const q = haobitSearch.value.trim().toLowerCase();
+    const list = (cachedHaobitSources || []).filter(item =>
+      !q || item.name.toLowerCase().includes(q) || item.fullName.toLowerCase().includes(q)
+    );
+    haobitGrid.replaceChildren();
+    if (!cachedHaobitSources) {
+      haobitGrid.append(el('span', 'muted small', '正在加载 HaoBIT 来源列表…'));
+      return;
+    }
+    if (!list.length) {
+      haobitGrid.append(el('span', 'muted small', '没有匹配的来源'));
+      return;
+    }
+    for (const item of list) {
+      const label = item.fullName && item.fullName !== item.name ? `${item.name} · ${item.fullName}` : item.name;
+      const chip = el('button', 'chip' + (selectedHaobit.has(item.name) ? ' active' : ''), label);
+      chip.type = 'button';
+      chip.onclick = () => {
+        if (selectedHaobit.has(item.name)) selectedHaobit.delete(item.name);
+        else {
+          if (selectedHaobit.size >= 30) { toast('最多选择 30 个来源', true); return; }
+          selectedHaobit.add(item.name);
+        }
+        renderHaobitPicker();
+      };
+      haobitGrid.append(chip);
+    }
+  };
+  const ensureHaobitSources = async () => {
+    if (haobitLoaded && cachedHaobitSources) { renderHaobitPicker(); return; }
+    haobitLoaded = true;
+    renderHaobitPicker();
+    try {
+      const res = await api('haobit/sources');
+      cachedHaobitSources = res.sources || [];
+    } catch (err) {
+      haobitGrid.replaceChildren(el('span', 'error small', '加载来源失败：' + err.message));
+      return;
+    }
+    renderHaobitPicker();
+  };
+  haobitSearch.oninput = renderHaobitPicker;
+
   const textField = field('提醒内容 / AI 执行指令', 'text', p.text || '', null, 'textarea');
   const reminderField = field('附加提醒（单独推送，可留空）', 'reminder', def?.type === 'reminder' ? p.text || def.title : p.reminder || '', null, 'textarea');
   const notifyField = field('执行完成后推送到微信', 'notify', def?.notify ?? true, null, 'checkbox');
 
-  form.append(paramGrid, urlsField, hostNotice, approveHostsField, textField, reminderField, notifyField);
+  form.append(paramGrid, haobitBox, urlsField, hostNotice, approveHostsField, textField, reminderField, notifyField);
 
   const f = form.elements;
   f.title.required = true;
@@ -1365,6 +1451,8 @@ async function editor(task) {
     for (const [key, show] of Object.entries(visibility)) {
       if (f[key]) f[key].closest('label').hidden = !show;
     }
+    haobitBox.hidden = t !== 'haobit';
+    if (t === 'haobit') void ensureHaobitSources();
     const textLabel = textField.querySelector('span');
     if (textLabel) {
       textLabel.textContent = t === 'ai' ? 'AI 执行指令（任意自然语言要求）' : '提醒内容';
@@ -1414,6 +1502,13 @@ async function editor(task) {
     if (dp.path !== undefined) f.path.value = dp.path;
     if (dp.operator) f.operator.value = dp.operator;
     if (dp.value !== undefined) f.value.value = dp.value;
+    if (Array.isArray(dp.sources)) {
+      selectedHaobit.clear();
+      for (const s of dp.sources) if (s) selectedHaobit.add(s);
+      renderHaobitPicker();
+    }
+    if (dp.keywords !== undefined) f.haobitKeywords.value = dp.keywords;
+    if (dp.aiExtract !== undefined) f.haobitAiExtract.checked = Boolean(dp.aiExtract);
     if (draft.notify !== undefined) f.notify.checked = Boolean(draft.notify);
     sync();
   }
@@ -1433,6 +1528,7 @@ async function editor(task) {
       const sched = buildScheduleObject();
       if (sched.type === 'once' && !sched.at) throw new Error('请选择单次执行的日期与时间');
       const t = f.type.value;
+      if (t === 'haobit' && !selectedHaobit.size) throw new Error('请至少选择一个 HaoBIT 通知来源');
       const urls = urlsField.hidden ? [] : f.urls.value.split('\n').map(line => line.trim()).filter(Boolean);
       await api(isEdit ? 'tasks/' + task.id : 'tasks', isEdit ? 'PUT' : 'POST', {
         title: f.title.value.trim(),
@@ -1449,7 +1545,12 @@ async function editor(task) {
           query: f.query.value.trim(),
           path: f.path.value.trim(),
           operator: f.operator.value,
-          value: f.value.value
+          value: f.value.value,
+          ...(t === 'haobit' ? {
+            sources: [...selectedHaobit],
+            keywords: f.haobitKeywords.value.trim(),
+            aiExtract: f.haobitAiExtract.checked
+          } : {})
         }
       });
       cachedSettings = null;
@@ -1488,7 +1589,18 @@ async function deleteTasks(taskRows) {
 /* Execution Records Page */
 async function runsPage(target) {
   const allRuns = await api('runs');
-  header(target, '执行记录', '查看定时任务的历史输出、执行耗时与微信送达状态', button('刷新记录', render));
+  const queuedCount = allRuns.filter(r => r.status === 'queued').length;
+  const runActions = el('div', 'row');
+  if (queuedCount > 0) {
+    runActions.append(button(`🛑 取消排队中的执行 (${queuedCount})`, async () => {
+      if (!window.confirm(`确认取消当前排队中的 ${queuedCount} 个任务执行？`)) return;
+      const res = await api('runs/cancel', 'POST', {});
+      toast(`已取消 ${res.cancelled} 个排队中的执行`);
+      await render();
+    }, 'danger'));
+  }
+  runActions.append(button('刷新记录', render));
+  header(target, '执行记录', '查看定时任务的历史输出、执行耗时与微信送达状态', runActions);
 
   const listWrap = el('div');
   const draw = () => {

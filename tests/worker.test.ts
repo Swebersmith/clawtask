@@ -610,3 +610,87 @@ test('chat blocks replayed run/delete actions from past dialog context when curr
   assert.doesNotMatch(res.reply, /加入执行队列/);
   assert.equal((await history(env.DB)).length, 0);
 });
+
+test('haobit task performs baseline init, incremental cross-source dedup, keyword filter, and optional AI body extraction', async () => {
+  const { env } = environment(), cfg = await settings(env.DB);
+  const def = definition({
+    title: '北理教务与通用通知',
+    type: 'haobit',
+    schedule: { type: 'interval', minutes: 10 },
+    params: { sources: ['通用', '公开通知', '教务部'], keywords: '奖学金|选课', aiExtract: true }
+  }, cfg);
+
+  const noticesV1 = [
+    { title: '关于2026年春季选课安排的通知', link: 'https://jwb.bit.edu.cn/n1.htm', date: '2026-11-29T16:00:00.000Z', source: '教务部' },
+    { title: '无关的食堂装修公告', link: 'https://www.bit.edu.cn/n2.htm', date: '2026-11-29T16:00:00.000Z', source: '通用' }
+  ];
+  const noticesV2 = [
+    // New notice appearing in BOTH 通用 and 公开通知 (should merge into 1!)
+    { title: '关于2026年诺康达奖学金评选的通知', link: 'https://www.bit.edu.cn/n3.htm', date: '2026-11-30T08:00:00.000Z', source: '通用' },
+    { title: '关于2026年诺康达奖学金评选的通知', link: 'https://xxgk.bit.edu.cn/n3.htm', date: '2026-11-30T08:00:00.000Z', source: '公开通知' },
+    ...noticesV1
+  ];
+
+  let stage = 1;
+  const original = globalThis.fetch;
+  env.AI = { run: async () => ({ response: '[1] 面向对象：全体本科生；截止时间：12月10日；请登录系统提交申请。' }) } as unknown as Ai;
+  globalThis.fetch = async input => {
+    const href = String(input);
+    if (href.includes('notices.json')) return Response.json(stage === 1 ? noticesV1 : noticesV2);
+    if (href.includes('feed.rss')) return new Response('<rss><channel></channel></rss>');
+    if (href.includes('bit.edu.cn/n3.htm')) return new Response('<html><body><article>全体本科生可申请，截止日期2026年12月10日。</article></body></html>');
+    return new Response('', { status: 404 });
+  };
+  try {
+    // 1. Cold start: builds baseline, silent notify=false
+    const first = await execute(env, cfg, def, null);
+    assert.equal(first.notify, false);
+    assert.match(first.text, /已初始化/);
+    assert.match(first.text, /春季选课安排/);
+    assert.doesNotMatch(first.text, /食堂装修/);
+
+    // 2. Second run with no changes: silent notify=false
+    const second = await execute(env, cfg, def, first.fingerprint);
+    assert.equal(second.notify, false);
+    assert.match(second.text, /暂无新增通知/);
+
+    // 3. Third run with new cross-source notice: notify=true, merged sources, AI extracted points!
+    stage = 2;
+    const third = await execute(env, cfg, def, second.fingerprint);
+    assert.equal(third.notify, true);
+    assert.match(third.text, /共 1 条/);
+    assert.match(third.text, /【通用 \/ 公开通知】/);
+    assert.match(third.text, /AI 要点提炼/);
+    assert.match(third.text, /12月10日/);
+    assert.doesNotMatch(third.text, /春季选课安排/);
+  } finally { globalThis.fetch = original; }
+});
+
+test('chat cancel_runs cancels other queued runs and provides queuedRuns + lastUpdatedTask context to AI', async () => {
+  const { env } = environment(), cfg = await settings(env.DB);
+  const t1 = await saveTask(env.DB, cfg, reminder('科技新闻总结'));
+  const t2 = await saveTask(env.DB, cfg, reminder('抖音续火花'));
+  const t3 = await saveTask(env.DB, cfg, reminder('喝水提醒'));
+  await changeTask(env.DB, t1.id, 'run');
+  await changeTask(env.DB, t2.id, 'run');
+  await changeTask(env.DB, t3.id, 'run');
+
+  let seenContext: Record<string, unknown> = {};
+  env.AI = {
+    run: async (_name: string, payload: any) => {
+      seenContext = JSON.parse(payload.messages[1].content);
+      return { response: { action: 'cancel_runs', keepId: t1.id } };
+    }
+  } as unknown as Ai;
+
+  const res = await chatRich(env, cfg, 'wx:owner', '停下来，只需要执行我上面说的那个任务');
+  assert.equal(Array.isArray(seenContext.queuedRuns) && (seenContext.queuedRuns as any[]).length, 3);
+  assert.ok(seenContext.lastUpdatedTask);
+  assert.equal(res.action, 'cancel_runs');
+  assert.match(res.reply, /已取消其他 2 个排队中的执行/);
+  assert.match(res.reply, /科技新闻总结/);
+
+  const runs = await history(env.DB);
+  assert.equal(runs.filter(r => r.status === 'queued').length, 1);
+  assert.equal(runs.filter(r => r.status === 'cancelled').length, 2);
+});

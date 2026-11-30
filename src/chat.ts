@@ -1,8 +1,8 @@
 import { audit, describeSchedule, dict, formatLocalTime, isUrlAllowed, newsFeed, Problem, publicUrl, str, taskTypeLabels } from './core.ts';
 import type { Definition, Env, Schedule, Settings, TaskType } from './core.ts';
 import { model, modelWithSearch, nativeSearchKind } from './model.ts';
-import { changeTask, confirm, findTask, history, proposeDeletion, saveTask, tasks } from './tasks.ts';
-import { externalSearch } from './tools.ts';
+import { cancelQueuedRuns, changeTask, confirm, findTask, history, proposeDeletion, saveTask, tasks } from './tasks.ts';
+import { externalSearch, resolveHaobitSourceNames } from './tools.ts';
 
 export interface ChatTurn {
   role: 'user' | 'assistant';
@@ -73,7 +73,8 @@ const tools = [
   'list: {}（列出所有任务）',
   'create: {task: {title,type,schedule,params,notify?,retries?}, memorize?: [{key,value}]} 或批量创建 {tasks: [最多5个任务对象]}',
   'update: {id,task: 部分修改字段，schedule 和 params 可各自只提供变化字段}',
-  'pause|resume|run: {id} 或批量 {ids:任务 ID 数组} 或 {all:true}（支持单个、多个或全部任务）',
+  'pause|resume|run: {id} 或批量 {ids:任务 ID 数组} 或 {all:true}（支持单个、多个或全部任务；注意：用户只说「执行一下」且未说「全部/都」时，严禁擅自用 all:true！）',
+  'cancel_runs: {id?, keepId?}（取消/撤回已排队尚未执行的任务：不传参数取消全部排队；传 id 取消该任务排队；传 keepId 取消除 keepId 以外的其他排队，适合「停下来，只执行上面那个」）',
   'info|history: {id}',
   'delete: {ids:任务 ID 数组}',
   'remember: {key,value} 或批量记住 {items: [{key,value}, ...]}（保存用户个人信息、习惯、偏好、背景、常用规则等长期记忆）',
@@ -87,12 +88,13 @@ const policy = '你是 ClawTask 的智能任务助手，使用简体中文。请
   '\n你既能正常聊天、解答关于 ClawTask 功能与用法的任何问题，也能根据自然语言创建和管理任意定时或单次任务。' +
   '当用户提问、咨询支持哪些任务、闲聊、或需要你先追问补充信息时，务必返回 {"action":"reply","reply":"清晰友好、排版整洁的简体中文回答"}，不要发明其他 action 名称。' +
   '当用户明确要求记住信息，或在对话中表达内容偏好（如「希望多一些科技相关的内容」）时，若对应有正在讨论的资讯/AI 任务可顺带 update 它的主题，或使用 remember / memorize 记录偏好，绝不要去执行无关任务。' +
-  '操作已有任务时必须引用 tasks 中实际给出的 ID。绝不虚假声称已执行操作。' +
+  '操作已有任务时必须引用 tasks 中实际给出的 ID。遇到模糊指代（如「执行一下」「改一下上面那个」「停下来，只跑刚才那个」）时，结合 queuedRuns、lastUpdatedTask 和最近对话自行判断目标任务：如果上下文明确指向某一个任务就只操作那一个，绝不要误用 all:true；如果实在无法确定是哪一个，请用 reply 礼貌追问用户。绝不虚假声称已执行操作。' +
   '\n工具列表（action 只能取以下枚举值之一）\n' + tools +
   '\n任务 type 枚举与选择规则：\n' +
   '- reminder：纯文本提醒（喝水、吃药、开会、打卡、倒计时提醒等），params.text 填提醒内容。\n' +
   '- ai：任意 AI 智能生成/执行任务（如每日英语单词、算法题、学习计划、文案写作、复盘提问、冷知识、结合网页/搜索的自定义分析等），params.text 填详细的 AI 执行指令，可选填 params.urls（最多3个HTTPS链接）或 params.query。\n' +
   '- summary：新闻/资讯热点总结简报（如 AI 新闻、社会热点、科技/机械/RSS 摘要），params.query 填主题，可选填 params.urls；若同时需要提醒，params.reminder 填提醒文本。\n' +
+  '- haobit：北京理工大学 HaoBIT（haobit.top）校园通知多来源增量监控。params.sources 填来源名称数组（如 ["通用","教务部","机械"]），可选 params.keywords（关键词过滤，多个用 | 分隔），可选 params.aiExtract（true/false，是否用 AI 提炼正文要点）；用户未指定频率时默认 interval 10 分钟。\n' +
   '- website：网站可用性/状态监控，params.urls 必须填实际 HTTPS 地址。\n' +
   '- rss：RSS/Atom 订阅更新监控，params.urls 必须填订阅源 HTTPS 地址。\n' +
   '- github：GitHub 仓库新版本 Release 监控，params.repo 必须填 owner/repo，用户未指定频率时默认 interval 30 分钟。\n' +
@@ -112,19 +114,20 @@ const clockChange = /\d{1,2}[:：]\d{2}|[\d零〇一二两三四五六七八九�
 const scheduleChange = /每天|每日|每周|每月|每年|每隔|间隔|工作日|周[一二三四五六日天末]|(?:今天|明天|后天)(?:执行|运行|提醒)|时区|(?:\d|[一二三四五六七八九十]+)[月号日年]|\d\s*(?:分钟|小时|天|周)|\bcron\b/i;
 
 const intentGuards: Record<string, RegExp> = {
-  run: /执行|运行|跑一下|跑一次|跑一跑|立刻|马上|立即|触发|测试|试试|重新发|发一次|发一遍|看看效果|\brun\b/i,
+  run: /执行|运行|跑|立刻|马上|立即|触发|测试|试试|重新发|发一次|发一遍|看看效果|\brun\b/i,
   delete: /删|移除|去掉|清空|清除|取消(?:这|该|第|全部|所有|任务)|不要(?:这|该|第)|\bdelete\b/i,
-  pause: /暂停|停用|停止|先别|关闭|关掉|\bpause\b/i,
-  resume: /恢复|开启|启用|打开|重启|继续执行|\bresume\b/i
+  pause: /停|先别|关闭|关掉|\bpause\b/i,
+  resume: /恢复|开启|启用|打开|重启|继续|\bresume\b/i,
+  cancel_runs: /停|撤回|取消|别执行|别跑|不要执行|只要|只需|只执行|\bcancel\b/i
 };
 
 function filterReplayedActions(actions: Record<string, unknown>[], prompt: string): Record<string, unknown>[] {
-  const kept = actions.filter(item => {
+  // Only filter out clearly replayed destructive/side-effect actions that have zero cue in the current prompt
+  return actions.filter(item => {
     const act = str(item.action, 30);
     const guard = intentGuards[act];
     return !guard || guard.test(prompt);
   });
-  return kept;
 }
 
 function localIsoNow(tz: string): string {
@@ -208,6 +211,15 @@ function normalizeDraft(rawDraft: Record<string, unknown>, prompt: string): Reco
   if (type === 'github' && !Object.keys(dict(draft.schedule)).length) {
     draft.schedule = { type: 'interval', minutes: 30 };
   }
+  if (type === 'haobit') {
+    if (!Object.keys(dict(draft.schedule)).length) draft.schedule = { type: 'interval', minutes: 10 };
+    if (typeof params.sources === 'string') {
+      params.sources = params.sources.split(/[、,，|\s]+/).map(s => s.trim()).filter(Boolean);
+    }
+    if (params.aiExtract === undefined && /ai\s*(?:提炼|总结|摘要|概括)|提炼要点|抓取正文/i.test(prompt)) {
+      params.aiExtract = true;
+    }
+  }
   draft.params = params;
   return draft;
 }
@@ -268,6 +280,11 @@ function formatTaskDetailCard(header: string, card: ChatTaskCard, extraNote = ''
   if (card.type === 'ai' && p.text) lines.push('🤖 执行指令：' + p.text.slice(0, 140));
   if (card.type === 'summary' && p.query) lines.push('📰 总结主题：' + p.query.slice(0, 120));
   if (card.type === 'summary' && p.reminder) lines.push('⏰ 附加提醒：' + p.reminder.slice(0, 120));
+  if (card.type === 'haobit' && p.sources?.length) {
+    lines.push('📢 监控来源：' + p.sources.join('、'));
+    if (p.keywords) lines.push('🔎 关键词过滤：' + p.keywords);
+    lines.push('🤖 AI 正文提炼：' + (p.aiExtract ? '已开启' : '未开启'));
+  }
   if (p.repo) lines.push('📦 监控仓库：' + p.repo);
   if (p.urls.length) lines.push('🔗 来源地址：' + p.urls.join('、'));
   if (extraNote) lines.push('', extraNote);
@@ -289,9 +306,9 @@ export async function parseTaskDraft(env: Env, config: Settings, prompt: string)
   if (!prompt || prompt.length > 2000) throw new Problem('请输入 1 至 2000 个字符');
   const parsePolicy = '你是 ClawTask 的任务解析器，只返回一个 JSON 对象。' +
     '把用户的自然语言任务需求解析为：{ok:true, task:{title,type,schedule,params,notify}}；如果缺少必要信息（如时间或目标），返回 {ok:false, reply:"简洁提示缺少什么", task:{尽量填充已知字段}}。' +
-    '\n支持 type：reminder、ai、summary、website、rss、github、github-search、api。' +
+    '\n支持 type：reminder、ai、summary、haobit、website、rss、github、github-search、api。' +
     '\nschedule 支持 {type:"once",delayMinutes:整数}、{type:"once",at:"含时区偏移ISO"}、{type:"interval",minutes:>=5}、{type:"cron",expression:"五字段Cron"}。' +
-    '\nparams 字段：text、reminder、urls（HTTPS数组）、repo、query、path、operator、value。';
+    '\nparams 字段：text、reminder、urls（HTTPS数组）、repo、query、path、operator、value、sources（haobit来源数组）、keywords（haobit关键词）、aiExtract（haobit是否AI提炼正文）。';
   const input = JSON.stringify({
     now: new Date().toISOString(),
     localIsoNow: localIsoNow(config.timezone),
@@ -301,6 +318,10 @@ export async function parseTaskDraft(env: Env, config: Settings, prompt: string)
   const response = dict(await model(env, config, parsePolicy, input, true));
   const rawTask = normalizeDraft(dict(response.task), prompt);
   const params = dict(rawTask.params);
+  if (rawTask.type === 'haobit' && Array.isArray(params.sources)) {
+    params.sources = await resolveHaobitSourceNames(params.sources.map(s => str(s, 60)));
+    rawTask.params = params;
+  }
   const unapprovedHosts: string[] = [];
   if (Array.isArray(params.urls)) {
     for (const u of params.urls) {
@@ -354,6 +375,10 @@ export async function chatRich(
     .filter(turn => turn && (turn.role === 'user' || turn.role === 'assistant') && typeof turn.text === 'string' && turn.text.trim())
     .slice(-16)
     .map(turn => ({ role: turn.role, text: turn.text.slice(0, 500) }));
+  const queuedRuns = (await env.DB.prepare("SELECT id,task_id,title,manual,status FROM runs WHERE status IN ('queued','running') ORDER BY ready_at LIMIT 15").all<{ id: string; task_id: string; title: string; manual: number; status: string }>()).results;
+  const lastUpdatedTask = rows.length
+    ? rows.slice().sort((a, b) => b.updated_at - a.updated_at)[0]
+    : null;
   const nativeSearch = config.webSearch ? nativeSearchKind(config) : null;
   const webSearchAvailable = Boolean(nativeSearch || config.searchUrl);
   const input = JSON.stringify({
@@ -362,12 +387,15 @@ export async function chatRich(
     localNow: format(Date.now()),
     timezone: config.timezone,
     webSearchAvailable,
-    tasks: rows.slice(0, 40).map(({ id, title, status, created_at, next_at, definition }) => ({
+    tasks: rows.slice(0, 40).map(({ id, title, status, created_at, updated_at, next_at, definition }) => ({
       id, title, status, type: definition.type,
       schedule: definition.schedule,
       reminder: (definition.params.reminder || (definition.type === 'reminder' ? definition.params.text : '') || '').slice(0, 120),
-      created: format(created_at), next: format(next_at)
+      ...(definition.type === 'haobit' ? { sources: definition.params.sources, keywords: definition.params.keywords, aiExtract: definition.params.aiExtract } : {}),
+      created: format(created_at), updated: format(updated_at), next: format(next_at)
     })),
+    ...(lastUpdatedTask ? { lastUpdatedTask: { id: lastUpdatedTask.id, title: lastUpdatedTask.title } } : {}),
+    ...(queuedRuns.length ? { queuedRuns: queuedRuns.map(r => ({ taskId: r.task_id, title: r.title, status: r.status, manual: Boolean(r.manual) })) } : {}),
     memory: longTermMemory.map(({ key, value }) => ({ key, value: value.slice(0, 600) })),
     ...(recentHistory.length ? { conversationHistory: recentHistory } : pastDialogTurns ? { pastDialogContext: pastDialogTurns } : {}),
     currentInstruction: prompt
@@ -379,7 +407,7 @@ export async function chatRich(
   const guardedList = filterReplayedActions(rawActionList, prompt);
   const actionList: Record<string, unknown>[] = guardedList.length
     ? guardedList
-    : [{ action: 'reply', reply: '收到，请问你是想修改相关任务的内容，还是让我记住这个偏好？' }];
+    : [{ action: 'reply', reply: '收到，请告诉我你具体想操作哪个任务，或直接描述新的需求。' }];
   const isCompound = actionList.length > 1;
   let currentConfig = config;
 
@@ -410,6 +438,13 @@ export async function chatRich(
         currentConfig = effectiveConfig;
         const createdCards: ChatTaskCard[] = [];
         for (const draft of rawList) {
+          if (draft.type === 'haobit') {
+            const dp = dict(draft.params);
+            if (Array.isArray(dp.sources)) {
+              dp.sources = await resolveHaobitSourceNames(dp.sources.map(s => str(s, 60)));
+              draft.params = dp;
+            }
+          }
           const saved = await saveTask(env.DB, effectiveConfig, draft);
           createdCards.push(toTaskCard(saved, effectiveConfig.timezone));
         }
@@ -438,6 +473,9 @@ export async function chatRich(
           : changesClock || scheduleChange.test(prompt) ? { ...old.schedule, ...dict(patch.schedule) } : old.schedule;
         if (old.type === 'reminder' && patch.type === 'summary' && !str(params.reminder)) params.reminder = old.params.text || old.title;
         if (patch.type === 'summary' || old.type === 'summary' && patch.type === undefined) keepSummaryTopic(params, prompt);
+        if ((patch.type === 'haobit' || old.type === 'haobit' && patch.type === undefined) && Array.isArray(params.sources)) {
+          params.sources = await resolveHaobitSourceNames(params.sources.map(s => str(s, 60)));
+        }
         if (typeof params.query === 'string' && params.query && !old.params.query && params.urls === undefined &&
           old.params.urls.length === 1 && old.params.urls[0] === newsFeed) params.urls = [];
         const mergedDraft = { ...old, ...patch, schedule, params: { ...old.params, ...params } };
@@ -491,6 +529,33 @@ export async function chatRich(
         }
         if (skipped.length) lines.push(`⚠️ ${skipped.length} 个任务未变更（${[...new Set(skipped)].join('；')}）`);
         return { reply: lines.join('\n') || '没有任务状态发生变更。', action: operation };
+      }
+      case 'cancel_runs': {
+        const keepId = str(item.keepId, 50);
+        const taskId = str(item.id, 50);
+        if (keepId) {
+          const kept = await findTask(env.DB, keepId);
+          const count = await cancelQueuedRuns(env.DB, { keepTaskId: keepId });
+          return {
+            reply: count
+              ? `🛑 已取消其他 ${count} 个排队中的执行，仅保留「${kept.title}」。`
+              : `ℹ️ 当前队列中没有其他待取消的任务，仅保留「${kept.title}」。`,
+            action: 'cancel_runs'
+          };
+        }
+        if (taskId) {
+          const row = await findTask(env.DB, taskId);
+          const count = await cancelQueuedRuns(env.DB, { taskId });
+          return {
+            reply: count ? `🛑 已取消「${row.title}」的 ${count} 个排队执行。` : `ℹ️ 「${row.title}」当前没有排队中的执行。`,
+            action: 'cancel_runs'
+          };
+        }
+        const count = await cancelQueuedRuns(env.DB);
+        return {
+          reply: count ? `🛑 已取消全部 ${count} 个排队中的任务执行。` : 'ℹ️ 当前没有排队中的任务执行。',
+          action: 'cancel_runs'
+        };
       }
       case 'info': {
         const row = await findTask(env.DB, id);

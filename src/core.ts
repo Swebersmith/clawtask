@@ -78,7 +78,7 @@ export function publicUrl(input: unknown): URL {
   } catch { throw new Problem('需要使用公开域名的 HTTPS 地址，且不得包含凭证、片段或自定义端口'); }
 }
 
-export const builtinHosts = ['api.github.com', 'www.theverge.com', 'venturebeat.com', 'techcrunch.com'] as const;
+export const builtinHosts = ['api.github.com', 'www.theverge.com', 'venturebeat.com', 'techcrunch.com', 'haobit.top'] as const;
 const builtin = new Set<string>(builtinHosts);
 const builtinFeeds = new Set([societyFeed, engineeringFeed]);
 export function isUrlAllowed(url: URL, config: Settings) {
@@ -208,12 +208,13 @@ export async function remote(url: URL, init: RequestInit = {}, ms = 6_000) {
 }
 
 export interface Schedule { type: 'once' | 'interval' | 'cron'; at?: number; minutes?: number; expression?: string; timezone: string }
-export const taskTypes = ['reminder', 'ai', 'website', 'rss', 'github', 'github-search', 'api', 'summary'] as const;
+export const taskTypes = ['reminder', 'ai', 'website', 'rss', 'github', 'github-search', 'api', 'summary', 'haobit'] as const;
 export type TaskType = typeof taskTypes[number];
 export const taskTypeLabels: Record<TaskType, string> = {
   reminder: '定时提醒',
   ai: 'AI 智能任务',
   summary: 'AI 资讯总结',
+  haobit: 'HaoBIT 通知',
   website: '网站监控',
   rss: 'RSS 订阅',
   github: 'GitHub 发布',
@@ -224,7 +225,19 @@ export interface Definition {
   title: string;
   type: TaskType;
   schedule: Schedule;
-  params: { text: string; reminder?: string; urls: string[]; repo: string; query: string; path: string; operator: string; value: string };
+  params: {
+    text: string;
+    reminder?: string;
+    urls: string[];
+    repo: string;
+    query: string;
+    path: string;
+    operator: string;
+    value: string;
+    sources?: string[];
+    keywords?: string;
+    aiExtract?: boolean;
+  };
   notify: boolean;
   retries: number;
 }
@@ -286,14 +299,23 @@ export function definition(input: unknown, config: Settings): Definition {
     if (s.expression.split(/\s+/).length !== 5 || !/^[\w ,*/#?-]+$/.test(s.expression) || /[Hh]/.test(s.expression.replace(/THU/gi, ''))) throw new Problem('请输入确定性的五字段 Cron 表达式');
     nextRun(s, Date.now());
   } else throw new Problem('未知时间计划');
+  const rawSources = Array.isArray(params.sources)
+    ? [...new Set(params.sources.map(item => str(item, 40)).filter(Boolean))].slice(0, 30)
+    : [];
   const p = {
     text: str(params.text, type === 'ai' ? 1600 : 800),
     reminder: type === 'summary' ? str(params.reminder, 800) : '',
     urls: Array.isArray(params.urls) ? params.urls.slice(0, 3).map(url => allowedUrl(url, config).href) : [],
     repo: str(params.repo, 150), query: str(params.query, 200), path: str(params.path, 160),
-    operator: str(params.operator, 20) || 'change', value: str(params.value, 200)
+    operator: str(params.operator, 20) || 'change', value: str(params.value, 200),
+    ...(type === 'haobit' ? {
+      sources: rawSources,
+      keywords: str(params.keywords, 200),
+      aiExtract: Boolean(params.aiExtract)
+    } : {})
   };
   if (type === 'ai' && !p.text) p.text = p.query || title;
+  if (type === 'haobit' && !rawSources.length) throw new Problem('请至少选择一个 HaoBIT 通知来源');
   if (['website','rss','api'].includes(type) && !p.urls.length) throw new Problem('该任务需要来源地址');
   if (type === 'github' && !/^[\w.-]+\/[\w.-]+$/.test(p.repo)) throw new Problem('请输入 owner/repo');
   if (!['change','eq','ne','gt','gte','lt','lte'].includes(p.operator)) throw new Problem('条件运算符无效');

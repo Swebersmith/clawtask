@@ -104,6 +104,28 @@ export async function confirm(db: D1Database, channel: string, code: string) {
   return result.meta.changes;
 }
 
+export async function cancelQueuedRuns(db: D1Database, options?: { taskId?: string; keepTaskId?: string }) {
+  const now = Date.now();
+  let result: D1Result;
+  if (options?.taskId) {
+    [result] = await db.batch([
+      db.prepare("UPDATE runs SET status='cancelled',finished_at=? WHERE status='queued' AND task_id=?").bind(now, options.taskId),
+      audit(db, 'runs.cancel', options.taskId)
+    ]);
+  } else if (options?.keepTaskId) {
+    [result] = await db.batch([
+      db.prepare("UPDATE runs SET status='cancelled',finished_at=? WHERE status='queued' AND task_id!=?").bind(now, options.keepTaskId),
+      audit(db, 'runs.cancel_except', options.keepTaskId)
+    ]);
+  } else {
+    [result] = await db.batch([
+      db.prepare("UPDATE runs SET status='cancelled',finished_at=? WHERE status='queued'").bind(now),
+      audit(db, 'runs.cancel_all', '')
+    ]);
+  }
+  return result.meta.changes ?? 0;
+}
+
 export async function history(db: D1Database, id?: string, limit = 30) {
   const columns = 'id,task_id,title,scheduled_at,started_at,finished_at,duration_ms,status,attempts,result,error,delivery,delivery_error,delivery_part';
   return (await (id ? db.prepare('SELECT ' + columns + ' FROM runs WHERE task_id=? ORDER BY scheduled_at DESC LIMIT ?').bind(id, limit)

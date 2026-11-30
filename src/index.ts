@@ -3,8 +3,8 @@ import type { Env, Settings } from './core.ts';
 import { chatRich, memoryRows, parseTaskDraft, storeMemory } from './chat.ts';
 import type { ChatTurn } from './chat.ts';
 import { listRemoteModels, model } from './model.ts';
-import { changeTask, confirm, history, proposeDeletion, prune, saveTask, tasks, tick } from './tasks.ts';
-import { externalSearch } from './tools.ts';
+import { cancelQueuedRuns, changeTask, confirm, history, proposeDeletion, prune, saveTask, tasks, tick } from './tasks.ts';
+import { externalSearch, fetchHaobitSources } from './tools.ts';
 import { WeChat, wechatCall } from './wechat.ts';
 
 export { WeChat };
@@ -137,7 +137,18 @@ async function api(request: Request, env: Env, url: URL) {
     return json(await saveTask(env.DB, effective, data, match[1]));
   }
   if (match && method === 'POST' && match[2]) return json(await changeTask(env.DB, match[1], match[2] as 'pause' | 'resume' | 'run'));
+  if (path === '/api/haobit/sources' && method === 'GET') {
+    return json({ sources: await fetchHaobitSources(url.searchParams.get('refresh') === '1') });
+  }
   if (path === '/api/runs' && method === 'GET') return json(await history(env.DB, str(url.searchParams.get('task'), 50) || undefined, int(Number(url.searchParams.get('limit')), 1, 100, 35)));
+  if (path === '/api/runs/cancel' && method === 'POST') {
+    const data = await body(request).catch(() => ({} as Record<string, unknown>));
+    const cancelled = await cancelQueuedRuns(env.DB, {
+      taskId: str(data.taskId, 50) || undefined,
+      keepTaskId: str(data.keepTaskId, 50) || undefined
+    });
+    return json({ ok: true, cancelled });
+  }
   const redeliver = /^\/api\/runs\/([a-f\d:-]{36,60})\/redeliver$/.exec(path);
   if (redeliver && method === 'POST') {
     const [result] = await env.DB.batch([
