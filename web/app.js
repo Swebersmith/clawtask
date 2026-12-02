@@ -868,6 +868,20 @@ async function overview(target) {
   target.append(cards);
 
   // Usage Meters (Live Updatable)
+  const estimatedDailyRuns = active.reduce((sum, t) => {
+    const s = t.definition?.schedule;
+    if (s?.type === 'interval' && s.minutes) return sum + Math.ceil(1440 / s.minutes);
+    if (s?.type === 'cron') return sum + 1;
+    return sum;
+  }, 0);
+  if (estimatedDailyRuns > (data.limits?.run ?? 0)) {
+    const warn = el('div', 'notice warn');
+    warn.append(
+      el('strong', '', `⚠️ 每日任务执行上限偏低：当前启用任务预计每天需执行约 ${estimatedDailyRuns} 次，已超过上限 ${data.limits.run} 次`),
+      el('span', 'small', '额度用尽后任务会积压排队，直到次日北京时间 08:00（UTC 00:00）重置时扎堆补发。请前往「模型与设置 → 配额与时区」调高「每日任务执行上限」（建议 300–600）。')
+    );
+    target.append(warn);
+  }
   const usageWrap = el('div');
   usageWrap.id = 'overview-usage';
   applyQuota({ usage: data.usage, limits: data.limits, resetAt: data.resetAt, updatedAt: data.updatedAt });
@@ -2070,12 +2084,24 @@ async function settingsPage(target) {
   const resources = el('div', 'split');
   resources.append(
     field('默认时区（IANA）', 'timezone', config.timezone),
-    field('每日任务执行上限（0–1440）', 'runs', config.runs, null, 'number'),
+    field('每日任务执行上限（0–1440）', 'runs', config.runs, null, 'number', '每 10 分钟高频监控每天消耗 144 次，建议设为 300–600 以免晚间任务积压到次日 08:00'),
     field('每日 AI 调用上限（0–5000）', 'calls', config.calls, null, 'number', 'Workers AI 免费额度建议 25–50；自有第三方 API 可设 500–5000（0=禁用）'),
     field('每日微信轮询上限（0–1440）', 'polls', config.polls, null, 'number'),
     field('微信上下文时限（小时，0 由 iLink 决定）', 'contextHours', config.contextHours, null, 'number'),
     field('启用微信每分钟轮询', 'poll', config.poll, null, 'checkbox')
   );
+  const runQuotaPresets = el('div', 'chip-row');
+  runQuotaPresets.append(el('span', 'muted small', '任务执行上限快捷填入：'));
+  for (const [label, value] of [
+    ['常规推荐 (300)', 300],
+    ['高频监控 (600)', 600],
+    ['全天候放开 (1440)', 1440]
+  ]) {
+    const c = el('button', 'chip', label);
+    c.type = 'button';
+    c.onclick = () => { form.elements.runs.value = String(value); toast('已填入每日任务执行上限：' + value + '，请点击底部保存'); };
+    runQuotaPresets.append(c);
+  }
   const quotaPresets = el('div', 'chip-row');
   quotaPresets.append(el('span', 'muted small', 'AI 调用上限快捷填入：'));
   for (const [label, value] of [
@@ -2088,7 +2114,7 @@ async function settingsPage(target) {
     c.onclick = () => { form.elements.calls.value = String(value); toast('已填入每日 AI 调用上限：' + value + '，请点击底部保存'); };
     quotaPresets.append(c);
   }
-  quotaWrap.append(resources, quotaPresets);
+  quotaWrap.append(resources, runQuotaPresets, quotaPresets);
   form.append(
     panel('配额与时区', quotaWrap),
     panel('长期记忆开关', field('启用 AI 长期记忆（对话中可记住你的偏好与习惯）', 'memory', config.memory, null, 'checkbox'))

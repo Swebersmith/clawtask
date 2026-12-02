@@ -7,7 +7,7 @@ import type { Env } from '../src/core.ts';
 import { changeTask, confirm, history, proposeDeletion, runMessages, saveTask, tasks, tick } from '../src/tasks.ts';
 import { chat, chatRich, memoryRows, parseTaskDraft, RECENT_DIALOG_KEY, storeMemory } from '../src/chat.ts';
 import { filterAndRankModels, listRemoteModels, model, modelWithSearch, nativeSearchKind } from '../src/model.ts';
-import { execute, externalSearch, feed } from '../src/tools.ts';
+import { execute, externalSearch, feed, sanitizeNewsText } from '../src/tools.ts';
 
 function environment() {
   const sql = new DatabaseSync(':memory:');
@@ -727,5 +727,25 @@ test('chat check action and fake please-wait recovery fetch live HaoBIT notices 
     const r2 = await chat(env, cfg, 'wx:owner', '看一下有什么新通知');
     assert.match(r2, /最新通知/);
     assert.match(r2, /期末考试安排/);
+  } finally { globalThis.fetch = original; }
+});
+
+test('sanitizeNewsText rewrites sensitive leader phrasing cleanly without duplicated titles in news summaries', async () => {
+  assert.equal(sanitizeNewsText('习近平发表重要讲话'), '中国国家主席发表重要讲话');
+  assert.equal(sanitizeNewsText('国家主席习近平出席会议'), '中国国家主席出席会议');
+  assert.equal(sanitizeNewsText('中国国家主席习近平会见外宾'), '中国国家主席会见外宾');
+  assert.equal(sanitizeNewsText('习近平总书记强调科技创新'), '中国国家主席强调科技创新');
+  assert.equal(sanitizeNewsText('习近平主席致贺信'), '中国国家主席致贺信');
+
+  const { env } = environment(), cfg = await settings(env.DB);
+  env.AI = { run: async () => ({ response: '• 国家主席习近平出席人工智能峰会 [1]。' }) } as unknown as Ai;
+  const def = definition({ title: '科技新闻', type: 'summary', schedule: { type: 'cron', expression: '0 8 * * *' }, params: { query: 'AI' } }, cfg);
+  const original = globalThis.fetch;
+  globalThis.fetch = async () => new Response('<rss><channel><item><title>习近平出席峰会</title><link>https://news.example.org/1</link></item></channel></rss>');
+  try {
+    const res = await execute(env, cfg, def, null);
+    assert.doesNotMatch(res.text, /习近平/);
+    assert.match(res.text, /中国国家主席出席人工智能峰会/);
+    assert.match(res.text, /中国国家主席出席峰会/);
   } finally { globalThis.fetch = original; }
 });

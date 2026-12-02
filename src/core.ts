@@ -54,7 +54,7 @@ export interface Settings {
 const defaults: Settings = {
   timezone: 'Asia/Shanghai', model: '@cf/meta/llama-3.3-70b-instruct-fp8-fast', provider: 'workers', baseUrl: '',
   maxTokens: 768, temperature: 0.2, system: '', hosts: [], searchUrl: '', webSearch: true, memory: true, poll: true,
-  runs: 60, calls: 25, polls: 1440, contextHours: 0
+  runs: 300, calls: 25, polls: 1440, contextHours: 0
 };
 
 export function timezone(value: unknown) {
