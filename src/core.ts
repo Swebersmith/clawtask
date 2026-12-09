@@ -50,11 +50,12 @@ export interface Settings {
   calls: number;
   polls: number;
   contextHours: number;
+  keepaliveHours: number;
 }
 const defaults: Settings = {
   timezone: 'Asia/Shanghai', model: '@cf/meta/llama-3.3-70b-instruct-fp8-fast', provider: 'workers', baseUrl: '',
   maxTokens: 768, temperature: 0.2, system: '', hosts: [], searchUrl: '', webSearch: true, memory: true, poll: true,
-  runs: 300, calls: 25, polls: 1440, contextHours: 0
+  runs: 300, calls: 25, polls: 1440, contextHours: 0, keepaliveHours: 48
 };
 
 export function timezone(value: unknown) {
@@ -117,7 +118,7 @@ export function editSettings(input: unknown, old: Settings): Settings {
   result.system = str(result.system, 1200);
   result.temperature = typeof result.temperature === 'number' && result.temperature >= 0 && result.temperature <= 2 ? result.temperature : old.temperature;
   for (const [name, lower, upper] of [
-    ['runs', 0, 1440], ['calls', 0, 5000], ['polls', 0, 1440], ['maxTokens', 128, 4096], ['contextHours', 0, 720]
+    ['runs', 0, 1440], ['calls', 0, 5000], ['polls', 0, 1440], ['maxTokens', 128, 4096], ['contextHours', 0, 720], ['keepaliveHours', 0, 168]
   ] as const) result[name] = int(result[name], lower, upper, old[name]);
   return result;
 }
@@ -273,6 +274,29 @@ export function nextRun(s: Schedule, after: number): number | null {
   if (s.type === 'interval') return after + s.minutes! * minute;
   try { return CronExpressionParser.parse(s.expression!, { currentDate: after, tz: s.timezone }).next().getTime(); }
   catch { throw new Problem('Cron 表达式无效，或找不到下次执行时间'); }
+}
+
+export function shouldSendKeepalive(
+  contextAt: number | undefined,
+  keepaliveSentFor: number | undefined,
+  keepaliveHours: number,
+  tz: string,
+  now = Date.now()
+): boolean {
+  if (!contextAt || !keepaliveHours || keepaliveSentFor === contextAt) return false;
+  const elapsedMs = now - contextAt;
+  if (elapsedMs < keepaliveHours * 3_600_000) return false;
+  // Urgent fallback: if overdue by 12h+, send even outside waking hours to avoid missing expiry
+  if (elapsedMs >= (keepaliveHours + 12) * 3_600_000) return true;
+  try {
+    const hourPart = new Intl.DateTimeFormat('en', { timeZone: tz, hour: 'numeric', hourCycle: 'h23' })
+      .formatToParts(now)
+      .find(part => part.type === 'hour')?.value;
+    const hour = Number(hourPart);
+    return Number.isFinite(hour) ? hour >= 8 && hour < 23 : true;
+  } catch {
+    return true;
+  }
 }
 
 export function definition(input: unknown, config: Settings): Definition {

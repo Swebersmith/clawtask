@@ -230,7 +230,7 @@ async function api(request: Request, env: Env, url: URL) {
     const started = Date.now();
     let status: { ok: boolean; time: number; durationMs: number; provider: string; model: string; draft: boolean; error?: string };
     try {
-      const response = await model(env, testConfig, '返回 JSON 对象 {"ok":true}', '测试结构化输出', true, { apiKey });
+      const response = await model(env, testConfig, '返回 JSON 对象 {"ok":true}', '测试结构化输出', true, { apiKey, noFallback: true });
       if (!response || typeof response === 'string' || response.ok !== true) throw new Problem('模型未遵循结构化输出要求');
       status = { ok: true, time: Date.now(), durationMs: Date.now() - started, provider: testConfig.provider, model: testConfig.model, draft: hasDraft };
     } catch (error) {

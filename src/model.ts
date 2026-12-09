@@ -5,6 +5,7 @@ export interface ModelOptions {
   apiKey?: string;
   skipQuota?: boolean;
   allowTextFallback?: boolean;
+  noFallback?: boolean;
 }
 
 function apiErrorHint(status: number, rawBody: string): string {
@@ -275,6 +276,8 @@ export async function modelWithSearch(
   return { text, sources, usedSearch: true, provider: kind };
 }
 
+const fallbackWorkersModel = '@cf/meta/llama-3.3-70b-instruct-fp8-fast';
+
 export async function model(env: Env, config: Settings, system: string, input: string, structured = false, options?: ModelOptions) {
   if (!options?.skipQuota && !await reserve(env.DB, 'ai', config.calls)) throw new Problem('今日 AI 调用额度已用完，UTC 00:00 恢复', 429);
   const basePayload = {
@@ -302,18 +305,42 @@ export async function model(env: Env, config: Settings, system: string, input: s
         return { response, raw };
       };
       let { response, raw } = await sendRequest(structured);
+      // Retry once on transient 503 / 429 congestion
+      if (!response.ok && [429, 502, 503, 504].includes(response.status) && !options?.noFallback) {
+        await new Promise(resolve => setTimeout(resolve, 900));
+        ({ response, raw } = await sendRequest(structured));
+      }
       // Fallback once if provider rejects response_format json_object
       if (!response.ok && structured && response.status === 400 && /response_format|json_object/i.test(raw)) {
         ({ response, raw } = await sendRequest(false));
       }
-      if (!response.ok) throw new Problem(apiErrorHint(response.status, raw), 502);
-      data = dict(JSON.parse(raw));
+      if (!response.ok) {
+        if ([429, 502, 503, 504].includes(response.status) && !options?.noFallback && env.AI) {
+          try {
+            data = dict(await env.AI.run(fallbackWorkersModel as Parameters<Ai['run']>[0], basePayload, { signal: AbortSignal.timeout(22_000) } as AiOptions));
+          } catch {
+            throw new Problem(apiErrorHint(response.status, raw), 502);
+          }
+        } else {
+          throw new Problem(apiErrorHint(response.status, raw), 502);
+        }
+      } else {
+        data = dict(JSON.parse(raw));
+      }
     } else {
       data = dict(await env.AI.run(config.model as Parameters<Ai['run']>[0], basePayload, { signal: AbortSignal.timeout(22_000) } as AiOptions));
     }
   } catch (error) {
     if (error instanceof Problem) throw error;
-    throw new Problem('模型请求失败、超时或结构化输出不可用', 502);
+    if (config.provider === 'custom' && !options?.noFallback && env.AI) {
+      try {
+        data = dict(await env.AI.run(fallbackWorkersModel as Parameters<Ai['run']>[0], basePayload, { signal: AbortSignal.timeout(22_000) } as AiOptions));
+      } catch {
+        throw new Problem('模型请求失败、超时或结构化输出不可用', 502);
+      }
+    } else {
+      throw new Problem('模型请求失败、超时或结构化输出不可用', 502);
+    }
   }
   const message = Array.isArray(data.choices) ? dict(dict(data.choices[0]).message) : {};
   const output = message.content ?? data.response;

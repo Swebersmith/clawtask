@@ -771,7 +771,7 @@ function runList(rows, full) {
     left.append(el('strong', '', run.title), el('span', 'muted small', date(run.scheduled_at)));
     const right = el('div', 'run-summary-right');
     right.append(tags(run.status));
-    if (run.delivery !== 'none') right.append(tags(run.delivery));
+    if (run.delivery !== 'none') right.append(el('span', 'tag ' + tagTone(run.delivery), '推送：' + (states[run.delivery] ?? run.delivery)));
     if (run.duration_ms != null) right.append(el('span', 'tag', (run.duration_ms / 1000).toFixed(2) + 's'));
     summary.append(left, right);
     row.append(summary);
@@ -854,7 +854,7 @@ async function overview(target) {
   const modelState = data.modelStatus?.ok ? 'good' : data.modelStatus ? 'bad' : 'warn';
   const modelLabel = data.modelStatus?.ok ? '连接正常' : data.modelStatus ? '测试失败' : '待测试';
   const statusItems = [
-    { label: '微信连接', badge: tags(data.wx.state), value: states[data.wx.state] ?? '暂不可用', sub: data.wx.pushBlock || data.wx.deliveryError || '最近轮询：' + date(data.wx.lastPoll), href: '#wechat' },
+    { label: '微信连接', badge: tags(data.wx.state), value: states[data.wx.state] ?? '暂不可用', sub: data.wx.pushBlock || data.wx.deliveryError || (data.wx.keepaliveSent ? '🔔 已发保活提醒，微信回 1 续期' : '最近轮询：' + date(data.wx.lastPoll)), href: '#wechat' },
     { label: 'AI 模型服务', badge: el('span', 'tag ' + modelState, modelLabel), value: data.model.split('/').pop() || data.model, sub: data.model, href: '#settings' },
     { label: '启用中任务', badge: el('span', 'tag accent', '共 ' + data.upcoming.length + ' 项'), value: active.length + ' 个运行中', sub: active.length ? '最近下次：' + date(active.slice().sort((a, b) => a.next_at - b.next_at)[0]?.next_at) : '暂无计划中任务', href: '#tasks' }
   ];
@@ -1661,6 +1661,17 @@ async function wechatPage(target) {
   const statusRow = el('div', 'row');
   statusRow.append(tags(data.state), el('span', 'muted small', '最近轮询：' + date(data.lastPoll) + ' · 最近消息：' + date(data.lastMessage)));
   info.append(steps, statusRow);
+  if (!data.keepaliveHours) {
+    info.append(el('div', 'notice', '🔕 微信通道自动保活提醒已关闭（可在「模型与设置 → 配额与时区」中开启，推荐 48 小时）。'));
+  } else if (data.bound && data.lastMessage) {
+    info.append(el('div', data.keepaliveSent ? 'notice warn' : 'notice info',
+      data.keepaliveSent
+        ? '🔔 已发送微信保活提醒：请在微信中直接回个 1 即可续期，并自动重新推送最近 24 小时因断联失败的消息。'
+        : `🔔 自动保活提醒已开启（每 ${data.keepaliveHours} 小时）· 预计下次提醒：${date(data.keepaliveDueAt)}（08:00–22:59 发送，微信回 1 即可零额度续期）`
+    ));
+  } else {
+    info.append(el('div', 'notice info', `🔔 自动保活提醒已开启（每 ${data.keepaliveHours} 小时）：建立微信会话后，到期前会自动发送极简提醒，微信回个 1 即可续期不断联。`));
+  }
   for (const warning of [data.pushBlock, data.pollError, data.deliveryError]) {
     if (warning) info.append(el('div', 'notice warn', '⚠️ ' + warning));
   }
@@ -2088,6 +2099,7 @@ async function settingsPage(target) {
     field('每日 AI 调用上限（0–5000）', 'calls', config.calls, null, 'number', 'Workers AI 免费额度建议 25–50；自有第三方 API 可设 500–5000（0=禁用）'),
     field('每日微信轮询上限（0–1440）', 'polls', config.polls, null, 'number'),
     field('微信上下文时限（小时，0 由 iLink 决定）', 'contextHours', config.contextHours, null, 'number'),
+    field('微信保活提醒间隔（小时，0=关闭，默认 48）', 'keepaliveHours', config.keepaliveHours ?? 48, null, 'number', '满设定小时且处于 08:00–22:59 时主动喊你回个 1 续期，防止错误 -2 断联'),
     field('启用微信每分钟轮询', 'poll', config.poll, null, 'checkbox')
   );
   const runQuotaPresets = el('div', 'chip-row');
@@ -2114,7 +2126,19 @@ async function settingsPage(target) {
     c.onclick = () => { form.elements.calls.value = String(value); toast('已填入每日 AI 调用上限：' + value + '，请点击底部保存'); };
     quotaPresets.append(c);
   }
-  quotaWrap.append(resources, runQuotaPresets, quotaPresets);
+  const keepalivePresets = el('div', 'chip-row');
+  keepalivePresets.append(el('span', 'muted small', '微信保活提醒快捷填入：'));
+  for (const [label, value] of [
+    ['关闭 (0h)', 0],
+    ['稳妥推荐 (48h)', 48],
+    ['宽松 (72h)', 72]
+  ]) {
+    const c = el('button', 'chip', label);
+    c.type = 'button';
+    c.onclick = () => { form.elements.keepaliveHours.value = String(value); toast('已填入微信保活提醒间隔：' + (value ? value + ' 小时' : '关闭') + '，请点击底部保存'); };
+    keepalivePresets.append(c);
+  }
+  quotaWrap.append(resources, runQuotaPresets, quotaPresets, keepalivePresets);
   form.append(
     panel('配额与时区', quotaWrap),
     panel('长期记忆开关', field('启用 AI 长期记忆（对话中可记住你的偏好与习惯）', 'memory', config.memory, null, 'checkbox'))
@@ -2127,7 +2151,7 @@ async function settingsPage(target) {
       const f = form.elements;
       const data = {};
       for (const key of ['provider', 'model', 'baseUrl', 'system', 'searchUrl', 'timezone']) data[key] = f[key].value;
-      for (const key of ['maxTokens', 'temperature', 'runs', 'calls', 'polls', 'contextHours']) data[key] = Number(f[key].value);
+      for (const key of ['maxTokens', 'temperature', 'runs', 'calls', 'polls', 'contextHours', 'keepaliveHours']) data[key] = Number(f[key].value);
       for (const key of ['poll', 'memory', 'webSearch']) data[key] = f[key].checked;
       data.hosts = hostsList;
       data.modelKey = f.clearModel.checked ? null : f.modelKey.value;

@@ -1,5 +1,5 @@
 import { DurableObject } from 'cloudflare:workers';
-import { audit, body, day, dict, json, minute, Problem, readText, remote, reserve, seal, settings, str, unseal } from './core.ts';
+import { audit, body, day, dict, json, minute, Problem, readText, remote, reserve, seal, settings, shouldSendKeepalive, str, unseal } from './core.ts';
 import type { Env, Settings } from './core.ts';
 import { chat } from './chat.ts';
 import { runMessages } from './tasks.ts';
@@ -9,7 +9,7 @@ const version = '2.4.8';
 interface Binding {
   id: string; token: string; owner: string; base: string; cursor: string; boundAt: number;
   context?: string; contextAt?: number; lastPoll?: number; failure?: string; expired?: boolean;
-  failures?: number; nextPoll?: number; deliveryError?: string;
+  failures?: number; nextPoll?: number; deliveryError?: string; keepaliveSentFor?: number;
 }
 interface Login { id: string; qr: string; base: string; expires: number; state: string }
 class ILinkError extends Error { constructor(readonly code: number) { super('iLink 返回错误 ' + code); } }
@@ -94,9 +94,12 @@ export class WeChat extends DurableObject<Env> {
         case '/status': {
           const b = await this.load<Binding>('binding');
           const config = await settings(this.env.DB);
+          const keepaliveDueAt = b?.contextAt && config.keepaliveHours ? b.contextAt + config.keepaliveHours * 3_600_000 : null;
+          const keepaliveSent = Boolean(b?.contextAt && b?.keepaliveSentFor === b.contextAt);
           return json({ bound: !!b, state: !b ? 'unbound' : b.expired ? 'expired' : !config.poll ? 'paused' : b.failure ? 'degraded' : b.lastPoll ? 'bound' : 'waiting',
             boundAt: b?.boundAt, lastPoll: b?.lastPoll, lastMessage: b?.contextAt, pollError: b?.failure,
-            pushBlock: contextProblem(b, config), deliveryError: b?.deliveryError });
+            pushBlock: contextProblem(b, config), deliveryError: b?.deliveryError,
+            keepaliveHours: config.keepaliveHours, keepaliveDueAt, keepaliveSent });
         }
         case '/qr/start': return json(await this.beginLogin());
         case '/qr/status': return json(await this.loginStatus(str((await body(request)).pin, 10)));
@@ -209,7 +212,15 @@ export class WeChat extends DurableObject<Env> {
         const exists = await this.env.DB.prepare('SELECT status FROM inbox WHERE id=?').bind(id).first();
         if (exists) continue;
         if (processed) return;
-        if (msg.context) await this.update(binding.id, { context: msg.context, contextAt: Date.now(), deliveryError: undefined });
+        let requeued = 0;
+        if (msg.context) {
+          await this.update(binding.id, { context: msg.context, contextAt: Date.now(), deliveryError: undefined, keepaliveSentFor: undefined });
+          const res = await this.env.DB.prepare(
+            "UPDATE runs SET delivery='pending',delivery_error=NULL WHERE delivery IN ('failed','blocked') AND scheduled_at>? AND (delivery_error LIKE '%iLink%' OR delivery_error LIKE '%微信%' OR delivery_error LIKE '%会话%')"
+          ).bind(Date.now() - 24 * 3_600_000).run();
+          requeued = res.meta.changes ?? 0;
+          if (requeued > 0) await audit(this.env.DB, 'wechat.auto_redeliver', String(requeued)).run();
+        }
         if (!await this.updateStillBound(binding.id)) return;
         const claim = await this.env.DB.prepare("INSERT OR IGNORE INTO inbox VALUES(?,?,'processing')").bind(id, Date.now()).run();
         if (!claim.meta.changes) continue;
@@ -219,6 +230,9 @@ export class WeChat extends DurableObject<Env> {
           let reply: string;
           try { reply = await chat(this.env, config, 'wx:' + binding.id, msg.text); }
           catch (error) { reply = error instanceof Problem ? error.message : '任务处理失败，请在管理后台查看'; }
+          if (requeued > 0) {
+            reply += `\n\n🔁 已自动将最近 ${requeued} 条因断联失败的推送重新加入发送队列。`;
+          }
           try { await this.send(reply, 'clawtask-reply-' + id, binding.id); status = 'accepted'; }
           catch { status = 'send_failed'; }
         }
@@ -226,6 +240,23 @@ export class WeChat extends DurableObject<Env> {
       }
       const cursor = str(response.get_updates_buf, 20_000);
       if (cursor) await this.update(binding.id, { cursor });
+      if (!processed) {
+        const latest = await this.load<Binding>('binding');
+        if (latest && latest.id === binding.id && !latest.expired && latest.context && latest.contextAt &&
+            !contextProblem(latest, config) &&
+            shouldSendKeepalive(latest.contextAt, latest.keepaliveSentFor, config.keepaliveHours, config.timezone)) {
+          const sentFor = latest.contextAt;
+          await this.update(latest.id, { keepaliveSentFor: sentFor });
+          const hours = Math.max(1, Math.floor((Date.now() - sentFor) / 3_600_000));
+          const reminder = `🔔 微信通道保活提醒：回个 1 即可续期\n（距上次微信互动已满 ${hours} 小时，防后续推送断联）`;
+          try {
+            await this.send(reminder, 'clawtask-keepalive-' + sentFor, latest.id);
+            await audit(this.env.DB, 'wechat.keepalive', hours + 'h').run();
+          } catch {
+            // keepaliveSentFor stays marked so an already-expired token won't trigger minute-by-minute retries
+          }
+        }
+      }
     } finally { this.polling = false; }
   }
 

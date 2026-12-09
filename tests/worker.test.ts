@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
-import { definition, describeSchedule, editSettings, engineeringFeed, newsFeed, nextRun, normalizeHost, publicUrl, remote, reserve, seal, secretIssue, secretStatus, settings, societyFeed, unseal } from '../src/core.ts';
+import { definition, describeSchedule, editSettings, engineeringFeed, newsFeed, nextRun, normalizeHost, publicUrl, remote, reserve, seal, secretIssue, secretStatus, settings, shouldSendKeepalive, societyFeed, unseal } from '../src/core.ts';
 import type { Env } from '../src/core.ts';
 import { changeTask, confirm, history, proposeDeletion, runMessages, saveTask, tasks, tick } from '../src/tasks.ts';
 import { chat, chatRich, memoryRows, parseTaskDraft, RECENT_DIALOG_KEY, storeMemory } from '../src/chat.ts';
@@ -747,5 +747,97 @@ test('sanitizeNewsText rewrites sensitive leader phrasing cleanly without duplic
     assert.doesNotMatch(res.text, /习近平/);
     assert.match(res.text, /中国国家主席出席人工智能峰会/);
     assert.match(res.text, /中国国家主席出席峰会/);
+  } finally { globalThis.fetch = original; }
+});
+
+test('shouldSendKeepalive respects interval, waking hours, dedupe, and urgent overdue override', () => {
+  const hour = 3_600_000;
+  // 2026-12-10 14:00+08:00 (daytime) and 2026-12-10 03:00+08:00 (quiet night)
+  const daytime = Date.parse('2026-12-10T14:00:00+08:00');
+  const night = Date.parse('2026-12-10T03:00:00+08:00');
+  // Before 48h -> false
+  assert.equal(shouldSendKeepalive(daytime - 47 * hour, undefined, 48, 'Asia/Shanghai', daytime), false);
+  // Disabled (0h) -> false
+  assert.equal(shouldSendKeepalive(daytime - 60 * hour, undefined, 0, 'Asia/Shanghai', daytime), false);
+  // At 48h during daytime -> true
+  assert.equal(shouldSendKeepalive(daytime - 48 * hour, undefined, 48, 'Asia/Shanghai', daytime), true);
+  // Already sent for the same contextAt -> false
+  assert.equal(shouldSendKeepalive(daytime - 50 * hour, daytime - 50 * hour, 48, 'Asia/Shanghai', daytime), false);
+  // At 49h during quiet night (03:00 CST) -> defer until daytime
+  assert.equal(shouldSendKeepalive(night - 49 * hour, undefined, 48, 'Asia/Shanghai', night), false);
+  // Overdue by 12h+ (60h >= 48 + 12) even at 03:00 CST -> urgent send!
+  assert.equal(shouldSendKeepalive(night - 60 * hour, undefined, 48, 'Asia/Shanghai', night), true);
+});
+
+test('WeChat keepalive pings and basic task-list queries bypass AI without consuming quota', async () => {
+  const { env } = environment(), cfg = await settings(env.DB);
+  await saveTask(env.DB, cfg, reminder('每日早报'));
+  let aiCalls = 0;
+  env.AI = {
+    run: async () => { aiCalls++; return { response: { action: 'reply', reply: 'AI 回复' } }; }
+  } as unknown as Ai;
+
+  // Keepalive pings on wx: bypass AI
+  const r1 = await chatRich(env, cfg, 'wx:owner', '1');
+  assert.equal(r1.action, 'keepalive');
+  assert.match(r1.reply, /已续期/);
+  const r2 = await chatRich(env, cfg, 'wx:owner', '续期');
+  assert.equal(r2.action, 'keepalive');
+  assert.equal(aiCalls, 0);
+
+  // Basic task listing bypasses AI
+  const r3 = await chatRich(env, cfg, 'web', '目前有什么任务');
+  assert.equal(r3.action, 'list');
+  assert.match(r3.reply, /每日早报/);
+  assert.equal(aiCalls, 0);
+
+  // Compound instruction still reaches AI
+  await chatRich(env, cfg, 'web', '目前有什么任务，都给我执行一次');
+  assert.equal(aiCalls, 1);
+
+  // Numbered choice "1" right after an AI disambiguation question reaches AI
+  await storeMemory(env, RECENT_DIALOG_KEY, '用户：改一下任务\n助手：请问你想修改哪一个？\n1. 每日早报\n2. 喝水提醒');
+  const r4 = await chatRich(env, cfg, 'wx:owner', '1');
+  assert.equal(r4.action, 'reply');
+  assert.equal(aiCalls, 2);
+});
+
+test('custom model retries transient HTTP 503 and falls back to Workers AI unless noFallback is set', async () => {
+  const { env } = environment();
+  const baseCfg = await settings(env.DB);
+  const customCfg = editSettings({
+    provider: 'custom',
+    baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
+    model: 'gemini-3.5-flash',
+    keepaliveHours: 72
+  }, baseCfg);
+  assert.equal(customCfg.keepaliveHours, 72);
+
+  let fetchCount = 0;
+  let fallbackUsed = false;
+  env.AI = {
+    run: async () => { fallbackUsed = true; return { response: '{"action":"reply","reply":"兜底成功"}' }; }
+  } as unknown as Ai;
+  const original = globalThis.fetch;
+  globalThis.fetch = async () => {
+    fetchCount++;
+    return new Response(JSON.stringify({ error: { message: 'This model is currently experiencing high demand.' } }), { status: 503 });
+  };
+  try {
+    // Normal chat/task call: retries once (2 fetches) then seamlessly falls back to Workers AI
+    const res = await model(env, customCfg, 'sys', 'hi', true, { apiKey: 'test-key' });
+    assert.equal(fetchCount, 2);
+    assert.equal(fallbackUsed, true);
+    assert.deepEqual(res, { action: 'reply', reply: '兜底成功' });
+
+    // /api/model/test with noFallback: fails immediately on first 503 without hiding the error
+    fetchCount = 0;
+    fallbackUsed = false;
+    await assert.rejects(
+      () => model(env, customCfg, 'sys', 'hi', true, { apiKey: 'test-key', skipQuota: true, noFallback: true }),
+      /HTTP 503/
+    );
+    assert.equal(fetchCount, 1);
+    assert.equal(fallbackUsed, false);
   } finally { globalThis.fetch = original; }
 });
