@@ -33,6 +33,8 @@ export function summaryFeeds(topic: string) {
   return sources.length ? sources : [newsFeed];
 }
 
+export type NotifyChannel = 'wechat' | 'telegram' | 'both';
+
 export interface Settings {
   timezone: string;
   model: string;
@@ -46,6 +48,7 @@ export interface Settings {
   webSearch: boolean;
   memory: boolean;
   poll: boolean;
+  notifyChannel: NotifyChannel;
   runs: number;
   calls: number;
   polls: number;
@@ -55,7 +58,7 @@ export interface Settings {
 const defaults: Settings = {
   timezone: 'Asia/Shanghai', model: '@cf/meta/llama-3.3-70b-instruct-fp8-fast', provider: 'workers', baseUrl: '',
   maxTokens: 768, temperature: 0.2, system: '', hosts: [], searchUrl: '', webSearch: true, memory: true, poll: true,
-  runs: 300, calls: 25, polls: 1440, contextHours: 0, keepaliveHours: 48
+  notifyChannel: 'wechat', runs: 300, calls: 25, polls: 1440, contextHours: 0, keepaliveHours: 48
 };
 
 export function timezone(value: unknown) {
@@ -115,6 +118,7 @@ export function editSettings(input: unknown, old: Settings): Settings {
   if (!Array.isArray(result.hosts) || result.hosts.length > 30) throw new Problem('最多批准 30 个域名');
   result.hosts = [...new Set(result.hosts.map(host => normalizeHost(host)))];
   if (typeof result.memory !== 'boolean' || typeof result.poll !== 'boolean' || typeof result.webSearch !== 'boolean') throw new Problem('无效的开关配置');
+  if (!['wechat', 'telegram', 'both'].includes(result.notifyChannel)) throw new Problem('无效的推送通道配置');
   result.system = str(result.system, 1200);
   result.temperature = typeof result.temperature === 'number' && result.temperature >= 0 && result.temperature <= 2 ? result.temperature : old.temperature;
   for (const [name, lower, upper] of [

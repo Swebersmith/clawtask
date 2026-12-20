@@ -3,7 +3,12 @@ import QRCode from 'qrcode';
 const $ = selector => document.querySelector(selector);
 const app = $('#app'), login = $('#login'), setup = $('#setup'), workspace = $('#workspace');
 
-const names = { overview: '概览', chat: 'AI 对话', tasks: '任务管理', runs: '执行记录', wechat: '微信连接', settings: '模型与设置' };
+const names = { overview: '概览', chat: 'AI 对话', tasks: '任务管理', runs: '执行记录', wechat: '微信连接', telegram: 'Telegram', settings: '模型与设置' };
+const channelOptions = [
+  { id: 'telegram', name: '仅 Telegram', tag: '永不断联', desc: 'Webhook 秒回 · 无需手动续期' },
+  { id: 'both', name: '微信 + Telegram 双推', tag: '双保险', desc: '两通道同时推送，互不阻塞' },
+  { id: 'wechat', name: '仅微信 ClawBot', tag: '默认通道', desc: '个人微信 iLink 双向推送' }
+];
 const types = {
   reminder: '定时提醒',
   ai: 'AI 智能任务',
@@ -29,8 +34,8 @@ const typeCards = [
 const states = {
   active: '启用', paused: '暂停', finished: '已完成', running: '运行中', queued: '排队中',
   failed: '失败', success: '成功', cancelled: '已取消', bound: '已连接', unbound: '未绑定',
-  waiting: '待首次轮询', degraded: '轮询退避', expired: '登录失效', pending: '等待发送',
-  sending: '发送中', accepted: 'iLink 已接受', blocked: '等待恢复', unknown: '发送状态未知', none: '无推送'
+  waiting: '待连接', degraded: '连接异常', expired: '登录失效', pending: '等待发送',
+  sending: '发送中', accepted: '已送达', blocked: '等待恢复', unknown: '发送状态未知', none: '无推送'
 };
 
 const providerPresets = [
@@ -716,7 +721,7 @@ function taskList(rows, full, selectedIds = null, onSelectChange = null) {
       tags(task.status),
       el('span', 'tag accent', types[task.definition.type] ?? task.definition.type)
     );
-    if (task.definition.notify) titleRow.append(el('span', 'tag', '🔔 微信推送'));
+    if (task.definition.notify) titleRow.append(el('span', 'tag', '🔔 开启推送'));
 
     const meta = el('div', 'task-meta');
     meta.append(
@@ -784,10 +789,10 @@ function runList(rows, full) {
       bodyActions.append(button('复制结果', () => copyText(run.result ?? run.error, '已复制执行结果'), 'sm'));
     }
     if (full && ['blocked', 'failed', 'unknown'].includes(run.delivery)) {
-      bodyActions.append(button('重试微信推送', async () => {
-        if (!window.confirm('重新发送可能产生一条重复微信消息。确认重试？')) return;
+      bodyActions.append(button('重试推送', async () => {
+        if (!window.confirm('重新发送可能产生一条重复推送消息。确认重试？')) return;
         await api('runs/' + run.id + '/redeliver', 'POST', {});
-        toast('已加入微信发送队列');
+        toast('已加入发送队列');
         await render();
       }, 'sm soft-primary'));
     }
@@ -813,7 +818,7 @@ async function overview(target) {
     anchor('✦ AI 对话', '#chat', 'btn-link soft-primary'),
     button('+ 创建任务', () => editor(), 'primary')
   );
-  header(target, '概览', '通过自然语言或可视化表单管理你的 AI 定时任务与微信推送', headActions);
+  header(target, '概览', '通过自然语言或可视化表单管理你的 AI 定时任务与微信 / Telegram 推送', headActions);
 
   // Quick NL Command Hero
   const hero = el('section', 'hero-command');
@@ -853,8 +858,33 @@ async function overview(target) {
   const active = data.upcoming.filter(t => t.status === 'active');
   const modelState = data.modelStatus?.ok ? 'good' : data.modelStatus ? 'bad' : 'warn';
   const modelLabel = data.modelStatus?.ok ? '连接正常' : data.modelStatus ? '测试失败' : '待测试';
+  const ch = data.notifyChannel || 'wechat';
+  const tg = data.tg || { state: 'unbound', bound: false };
+  const channelCard = ch === 'telegram'
+    ? {
+      label: 'Telegram 推送',
+      badge: tags(tg.state),
+      value: tg.bound ? '@' + tg.botUsername : (states[tg.state] ?? '未绑定'),
+      sub: tg.deliveryError || (tg.bound ? '永久在线无需续期 · 最近推送：' + date(tg.lastDelivery) : '点击配置 Bot Token 并完成一键绑定'),
+      href: '#telegram'
+    }
+    : ch === 'both'
+      ? {
+        label: '双通道推送（微信 + TG）',
+        badge: el('span', 'tag ' + (tg.bound || data.wx.state === 'bound' ? 'good' : 'warn'), tg.bound && data.wx.state === 'bound' ? '双通道就绪' : tg.bound ? 'TG 就绪' : '待配置'),
+        value: '微信 + Telegram',
+        sub: `TG：${tg.bound ? '@' + tg.botUsername : '未绑定'} · 微信：${states[data.wx.state] ?? '未绑定'}`,
+        href: '#telegram'
+      }
+      : {
+        label: '微信连接',
+        badge: tags(data.wx.state),
+        value: states[data.wx.state] ?? '暂不可用',
+        sub: data.wx.pushBlock || data.wx.deliveryError || (data.wx.keepaliveSent ? '🔔 已发保活提醒，微信回 1 续期' : '最近轮询：' + date(data.wx.lastPoll)),
+        href: '#wechat'
+      };
   const statusItems = [
-    { label: '微信连接', badge: tags(data.wx.state), value: states[data.wx.state] ?? '暂不可用', sub: data.wx.pushBlock || data.wx.deliveryError || (data.wx.keepaliveSent ? '🔔 已发保活提醒，微信回 1 续期' : '最近轮询：' + date(data.wx.lastPoll)), href: '#wechat' },
+    channelCard,
     { label: 'AI 模型服务', badge: el('span', 'tag ' + modelState, modelLabel), value: data.model.split('/').pop() || data.model, sub: data.model, href: '#settings' },
     { label: '启用中任务', badge: el('span', 'tag accent', '共 ' + data.upcoming.length + ' 项'), value: active.length + ' 个运行中', sub: active.length ? '最近下次：' + date(active.slice().sort((a, b) => a.next_at - b.next_at)[0]?.next_at) : '暂无计划中任务', href: '#tasks' }
   ];
@@ -1640,10 +1670,36 @@ async function runsPage(target) {
   draw();
 }
 
+/* Shared Delivery Channel Switcher */
+function channelSwitcherPanel(activeChannel, extraNotice = '') {
+  const wrap = el('div', 'stack-sm');
+  const grid = el('div', 'preset-grid');
+  for (const ch of channelOptions) {
+    const selected = (activeChannel || 'wechat') === ch.id;
+    const card = el('button', 'preset-card' + (selected ? ' selected' : ''));
+    card.type = 'button';
+    const top = el('div', 'preset-card-head');
+    top.append(el('strong', '', ch.name), el('span', 'tag' + (selected ? ' good' : ''), selected ? '当前启用' : ch.tag));
+    card.append(top, el('small', '', ch.desc));
+    card.onclick = () => working(card, async () => {
+      if (selected) return;
+      await api('settings', 'PUT', { notifyChannel: ch.id });
+      cachedSettings = null;
+      toast('定时任务推送通道已切换为：' + ch.name);
+      await render();
+    });
+    grid.append(card);
+  }
+  wrap.append(grid);
+  if (extraNotice) wrap.append(el('div', 'notice warn', extraNotice));
+  return panel('定时任务推送通道（可随时切换）', wrap);
+}
+
 /* WeChat Page */
 async function wechatPage(target) {
   const data = await api('wechat/status');
   header(target, '微信连接', '绑定个人微信 ClawBot，在微信里直接对话创建任务并接收推送', button('刷新状态', render));
+  target.append(channelSwitcherPanel(data.notifyChannel));
 
   const steps = el('div', 'wx-steps');
   const stepData = [
@@ -1730,6 +1786,140 @@ async function wechatPage(target) {
   }
   info.append(actions, qr);
   target.append(panel('个人微信 ClawBot 连接', info));
+}
+
+/* Telegram Page */
+async function telegramPage(target) {
+  const data = await api('telegram/status');
+  header(target, 'Telegram 连接', '绑定个人 Telegram Bot：Webhook 秒回对话、定时任务永久推送，无需任何手动续期', button('刷新状态', render));
+
+  const switchTip = data.bound && data.notifyChannel === 'wechat'
+    ? '💡 Telegram 已绑定成功，但当前推送通道仍为「仅微信」——点击上方「仅 Telegram」或「微信 + Telegram 双推」即可立即生效。'
+    : '';
+  target.append(channelSwitcherPanel(data.notifyChannel, switchTip));
+
+  const steps = el('div', 'wx-steps');
+  const stepData = [
+    { done: data.configured, title: '1. 配置 Bot Token', desc: data.configured ? '@' + data.botUsername + ' · Webhook 已注册' : '在 @BotFather 创建 Bot 后粘贴 Token' },
+    { done: data.bound, title: '2. 绑定所有者账号', desc: data.bound ? '已绑定 ' + (data.ownerName || '本人账号') : '点击一键绑定链接或在 TG 发送绑定码' },
+    { done: data.bound && !data.deliveryError, title: '3. 永久稳定推送', desc: data.bound ? '无需手动续期，随时可测试连通性' : '完成前两步后即可测试推送' }
+  ];
+  for (const s of stepData) {
+    const card = el('div', 'wx-step' + (s.done ? ' done' : ''));
+    card.append(el('strong', '', (s.done ? '✅ ' : '○ ') + s.title), el('span', 'muted small', s.desc));
+    steps.append(card);
+  }
+
+  const info = el('div', 'stack');
+  const statusRow = el('div', 'row');
+  statusRow.append(
+    tags(data.state),
+    el('span', 'muted small',
+      (data.botUsername ? 'Bot：@' + data.botUsername + ' · ' : '') +
+      (data.ownerName ? '所有者：' + data.ownerName + ' · ' : '') +
+      '最近消息：' + date(data.lastMessage) + ' · 最近推送：' + date(data.lastDelivery))
+  );
+  info.append(steps, statusRow);
+  if (data.deliveryError) info.append(el('div', 'notice warn', '⚠️ ' + data.deliveryError));
+
+  // Token Setup Form
+  const setupForm = el('form', 'stack-sm');
+  const tokenLabel = el('label');
+  tokenLabel.append(
+    el('span', '', data.configured ? 'Telegram Bot Token（已加密保存，留空可直接重新注册 Webhook）' : 'Telegram Bot Token（从 @BotFather 获取）'),
+    el('span', 'hint', 'Token 经 AES-GCM 加密存放在 D1 中，系统会自动向 Telegram 注册带密钥验签的 Webhook')
+  );
+  const tokenRow = el('div', 'input-action');
+  const tokenInput = Object.assign(el('input'), {
+    type: 'password',
+    name: 'token',
+    autocomplete: 'off',
+    placeholder: data.configured ? '留空保持原 Token，或粘贴新 Token 替换' : '粘贴类似 123456789:AAEC... 的 Bot Token'
+  });
+  const saveBtn = el('button', 'primary', data.configured ? '更新 / 重注册 Webhook' : '保存并注册 Webhook');
+  tokenRow.append(tokenInput, saveBtn);
+  tokenLabel.append(tokenRow);
+  setupForm.append(tokenLabel);
+  setupForm.onsubmit = event => {
+    event.preventDefault();
+    void working(saveBtn, async () => {
+      const res = await api('telegram/setup', 'POST', { token: tokenInput.value.trim() });
+      tokenInput.value = '';
+      toast(res.bound ? '已更新 Telegram Webhook 配置' : 'Bot 已连接，请完成下方一键绑定');
+      await render();
+    });
+  };
+  info.append(setupForm);
+
+  // One-click Owner Binding Box
+  if (data.configured && (!data.bound || data.bindCode)) {
+    const bindBox = el('div', 'notice info stack-sm');
+    bindBox.append(el('strong', '', data.bound ? '🔐 重新绑定 Telegram 所有者（仅绑定后的本人账号可对话）' : '🔐 第二步：在 Telegram 中完成所有者绑定（防止他人误用）'));
+    if (data.bindCode) {
+      const cmd = '/bind ' + data.bindCode;
+      bindBox.append(el('span', 'small', '有效期至 ' + date(data.bindCodeExpires) + '：点击下方按钮在 Telegram 中点一下「Start / 开始」，或手动给 @' + data.botUsername + ' 发送：' + cmd));
+      const bindBtns = el('div', 'row');
+      if (data.deepLink) {
+        const link = anchor('✈ 打开 Telegram 一键绑定 ↗', data.deepLink, 'btn-link primary');
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
+        bindBtns.append(link);
+      }
+      bindBtns.append(
+        button('复制 ' + cmd, () => copyText(cmd, '已复制绑定指令：' + cmd), 'sm'),
+        button('我已绑定，刷新状态', render, 'sm soft-primary'),
+        button('重新生成绑定码', async () => {
+          await api('telegram/bind-code', 'POST', {});
+          toast('已生成新的绑定码');
+          await render();
+        }, 'sm')
+      );
+      bindBox.append(bindBtns);
+    } else {
+      bindBox.append(
+        el('span', 'small', '绑定码已过期，点击下方按钮重新生成一键绑定链接。'),
+        button('生成绑定码', async () => {
+          await api('telegram/bind-code', 'POST', {});
+          toast('已生成新的绑定码');
+          await render();
+        }, 'soft-primary sm')
+      );
+    }
+    info.append(bindBox);
+  }
+
+  // Test / Rebind / Unbind Actions
+  if (data.configured) {
+    const actions = el('div', 'row');
+    if (data.bound) {
+      actions.append(
+        button('发送测试消息', async () => {
+          await api('telegram/test', 'POST', {});
+          toast('Telegram 测试消息已发送，请在客户端查收');
+          await render();
+        }, 'soft-primary'),
+        button('更换绑定账号', async () => {
+          await api('telegram/bind-code', 'POST', {});
+          toast('已生成新绑定码，请在目标 Telegram 账号中打开链接');
+          await render();
+        })
+      );
+    }
+    actions.append(
+      button('解除 Telegram 绑定', async () => {
+        if (!window.confirm('确认移除 Telegram Bot 配置并删除 Webhook？')) return;
+        await api('telegram/unbind', 'POST', {});
+        toast('已解除 Telegram 绑定');
+        await render();
+      }, 'danger')
+    );
+    info.append(actions);
+    if (data.webhookUrl) {
+      info.append(el('span', 'muted small', 'Webhook 地址：' + data.webhookUrl + '（启用 Secret Token 验签，零轮询额度消耗）'));
+    }
+  }
+
+  target.append(panel('Telegram Bot 配置与所有者绑定', info));
 }
 
 /* Settings & Revamped API Onboarding Page */
@@ -2098,6 +2288,11 @@ async function settingsPage(target) {
     field('每日任务执行上限（0–1440）', 'runs', config.runs, null, 'number', '每 10 分钟高频监控每天消耗 144 次，建议设为 300–600 以免晚间任务积压到次日 08:00'),
     field('每日 AI 调用上限（0–5000）', 'calls', config.calls, null, 'number', 'Workers AI 免费额度建议 25–50；自有第三方 API 可设 500–5000（0=禁用）'),
     field('每日微信轮询上限（0–1440）', 'polls', config.polls, null, 'number'),
+    field('定时任务推送通道', 'notifyChannel', config.notifyChannel || 'wechat', {
+      wechat: '仅微信 ClawBot',
+      telegram: '仅 Telegram（无需续期）',
+      both: '微信 + Telegram 双推'
+    }),
     field('微信上下文时限（小时，0 由 iLink 决定）', 'contextHours', config.contextHours, null, 'number'),
     field('微信保活提醒间隔（小时，0=关闭，默认 48）', 'keepaliveHours', config.keepaliveHours ?? 48, null, 'number', '满设定小时且处于 08:00–22:59 时主动喊你回个 1 续期，防止错误 -2 断联'),
     field('启用微信每分钟轮询', 'poll', config.poll, null, 'checkbox')
@@ -2150,7 +2345,7 @@ async function settingsPage(target) {
     void working(submit, async () => {
       const f = form.elements;
       const data = {};
-      for (const key of ['provider', 'model', 'baseUrl', 'system', 'searchUrl', 'timezone']) data[key] = f[key].value;
+      for (const key of ['provider', 'model', 'baseUrl', 'system', 'searchUrl', 'timezone', 'notifyChannel']) data[key] = f[key].value;
       for (const key of ['maxTokens', 'temperature', 'runs', 'calls', 'polls', 'contextHours', 'keepaliveHours']) data[key] = Number(f[key].value);
       for (const key of ['poll', 'memory', 'webSearch']) data[key] = f[key].checked;
       data.hosts = hostsList;
@@ -2244,6 +2439,7 @@ async function render() {
     if (current === 'tasks') await tasksPage(content);
     if (current === 'runs') await runsPage(content);
     if (current === 'wechat') await wechatPage(content);
+    if (current === 'telegram') await telegramPage(content);
     if (current === 'settings') await settingsPage(content);
   } catch (error) {
     if (marker !== generation) return;

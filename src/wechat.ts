@@ -99,7 +99,8 @@ export class WeChat extends DurableObject<Env> {
           return json({ bound: !!b, state: !b ? 'unbound' : b.expired ? 'expired' : !config.poll ? 'paused' : b.failure ? 'degraded' : b.lastPoll ? 'bound' : 'waiting',
             boundAt: b?.boundAt, lastPoll: b?.lastPoll, lastMessage: b?.contextAt, pollError: b?.failure,
             pushBlock: contextProblem(b, config), deliveryError: b?.deliveryError,
-            keepaliveHours: config.keepaliveHours, keepaliveDueAt, keepaliveSent });
+            keepaliveHours: config.keepaliveHours, keepaliveDueAt, keepaliveSent,
+            notifyChannel: config.notifyChannel });
         }
         case '/qr/start': return json(await this.beginLogin());
         case '/qr/status': return json(await this.loginStatus(str((await body(request)).pin, 10)));
@@ -113,6 +114,18 @@ export class WeChat extends DurableObject<Env> {
           ]);
           return json({ ok: true });
         case '/test': return json(await this.send('ClawTask 微信测试消息', 'clawtask-' + crypto.randomUUID()));
+        case '/push': {
+          const payload = await body(request, 65_536);
+          const runId = str(payload.runId, 80);
+          const messages = Array.isArray(payload.messages) ? payload.messages.map(m => str(m, 9000)).filter(Boolean) : [];
+          if (!runId || !messages.length) throw new Problem('缺少推送内容');
+          const bindingId = (await this.load<Binding>('binding'))?.id;
+          for (let i = 0; i < messages.length; i++) {
+            const id = 'clawtask-run-' + runId + (messages.length > 1 ? '-' + (i + 1) : '');
+            await this.send(messages[i], id, bindingId);
+          }
+          return json({ ok: true });
+        }
         case '/poll': await this.poll(); return json({ ok: true });
         case '/deliver': await this.deliver(); return json({ ok: true });
         default: return json({ error: '找不到操作' }, 404);

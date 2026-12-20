@@ -5,6 +5,7 @@ import type { ChatTurn } from './chat.ts';
 import { listRemoteModels, model } from './model.ts';
 import { cancelQueuedRuns, changeTask, confirm, history, proposeDeletion, prune, saveTask, tasks, tick } from './tasks.ts';
 import { externalSearch, fetchHaobitSources } from './tools.ts';
+import { deliverTelegramOrBoth, handleTelegramWebhook, regenerateTelegramBindCode, setupTelegram, telegramStatus, testTelegram, unbindTelegram } from './telegram.ts';
 import { WeChat, wechatCall } from './wechat.ts';
 
 export { WeChat };
@@ -75,7 +76,14 @@ async function testWeChat(env: Env) {
   return wechatCall(env, 'test', {});
 }
 
-async function api(request: Request, env: Env, url: URL) {
+async function pushWeChatMessages(env: Env, runId: string, messages: string[]) {
+  const res = await wechatCall(env, 'push', { runId, messages });
+  if (res.ok) return { ok: true, blocked: false, error: '' };
+  const payload = await res.json<{ error?: string }>().catch(() => ({ error: '' }));
+  return { ok: false, blocked: res.status === 409, error: str(payload.error, 220) || '微信推送失败' };
+}
+
+async function api(request: Request, env: Env, url: URL, ctx?: ExecutionContext) {
   const path = url.pathname;
   const method = request.method;
   if (path === '/api/health' && method === 'GET') {
@@ -86,6 +94,9 @@ async function api(request: Request, env: Env, url: URL) {
   }
   const issue = secretIssue(env);
   if (issue) throw new Problem(issue, 503);
+  if (path === '/api/telegram/webhook' && method === 'POST') {
+    return handleTelegramWebhook(request, env, ctx);
+  }
   if (method !== 'GET' && request.headers.get('Origin') !== url.origin) throw new Problem('请求来源无效', 403);
   if (path === '/api/login' && method === 'POST') return signIn(env, request);
   if (!await authenticated(env, request)) throw new Problem('请登录管理后台', 401);
@@ -101,17 +112,26 @@ async function api(request: Request, env: Env, url: URL) {
     return wechatCall(env, path.slice('/api/wechat/'.length), await body(request));
   }
   const config = await settings(env.DB);
+  if (path === '/api/telegram/status' && method === 'GET') return json(await telegramStatus(env, config));
+  if (path === '/api/telegram/setup' && method === 'POST') {
+    const data = await body(request).catch(() => ({} as Record<string, unknown>));
+    return json(await setupTelegram(env, config, str(data.token, 200), url.origin));
+  }
+  if (path === '/api/telegram/bind-code' && method === 'POST') return json(await regenerateTelegramBindCode(env, config));
+  if (path === '/api/telegram/test' && method === 'POST') return json(await testTelegram(env));
+  if (path === '/api/telegram/unbind' && method === 'POST') return json(await unbindTelegram(env));
   if (path === '/api/usage' && method === 'GET') {
     return json(await readQuota(env.DB, config));
   }
   if (path === '/api/overview' && method === 'GET') {
-    const [quota, wx, upcoming, runs, modelStatus] = await Promise.all([
+    const [quota, wx, tg, upcoming, runs, modelStatus] = await Promise.all([
       readQuota(env.DB, config),
       wechatCall(env, 'status').then(res => res.json()),
+      telegramStatus(env, config),
       tasks(env.DB), history(env.DB, undefined, 5),
       env.DB.prepare("SELECT value FROM settings WHERE key='model_health'").first<string>('value')
     ]);
-    return json({ usage: quota.usage, limits: quota.limits, resetAt: quota.resetAt, updatedAt: quota.updatedAt, wx, timezone: config.timezone,
+    return json({ usage: quota.usage, limits: quota.limits, resetAt: quota.resetAt, updatedAt: quota.updatedAt, wx, tg, notifyChannel: config.notifyChannel, timezone: config.timezone,
       model: config.model, modelStatus: modelStatus ? JSON.parse(modelStatus) : null, upcoming, runs });
   }
   if (path === '/api/tasks' && method === 'GET') return json(await tasks(env.DB));
@@ -169,6 +189,24 @@ async function api(request: Request, env: Env, url: URL) {
     const result = await chatRich(env, config, 'web', str(data.message, 2001), {
       history: chatHistory,
       sendTest: async () => {
+        if (config.notifyChannel === 'telegram') {
+          await testTelegram(env);
+          return;
+        }
+        if (config.notifyChannel === 'both') {
+          const [tgRes, wxRes] = await Promise.allSettled([
+            testTelegram(env),
+            testWeChat(env).then(async r => {
+              if (!r.ok) throw new Problem(str((await r.json<{ error?: string }>()).error) || '微信测试消息发送失败', r.status);
+            })
+          ]);
+          if (tgRes.status === 'rejected' && wxRes.status === 'rejected') {
+            const tgMsg = tgRes.reason instanceof Problem ? tgRes.reason.message : 'Telegram 失败';
+            const wxMsg = wxRes.reason instanceof Problem ? wxRes.reason.message : '微信失败';
+            throw new Problem(`Telegram：${tgMsg}；微信：${wxMsg}`, 502);
+          }
+          return;
+        }
         const response = await testWeChat(env);
         if (!response.ok) throw new Problem(str((await response.json<{error?: string}>()).error) || '微信测试消息发送失败', response.status);
       }
@@ -192,9 +230,11 @@ async function api(request: Request, env: Env, url: URL) {
   if (path === '/api/settings' && method === 'PUT') {
     const data = await body(request);
     const updated = editSettings(data, config);
+    const modelChanged = updated.provider !== config.provider || updated.model !== config.model ||
+      updated.baseUrl !== config.baseUrl || data.modelKey === null || Boolean(str(data.modelKey, 4096));
     const statements = [
       env.DB.prepare("INSERT INTO settings VALUES('config',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").bind(JSON.stringify(updated)),
-      env.DB.prepare("DELETE FROM settings WHERE key='model_health'"),
+      ...(modelChanged ? [env.DB.prepare("DELETE FROM settings WHERE key='model_health'")] : []),
       audit(env.DB, 'settings.update', '')
     ];
     for (const [key, field] of [['model_key','modelKey'], ['search_key','searchKey']]) {
@@ -279,10 +319,10 @@ async function api(request: Request, env: Env, url: URL) {
 }
 
 export default {
-  async fetch(request: Request, env: Env) {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext) {
     const url = new URL(request.url);
     if (!url.pathname.startsWith('/api/')) return env.ASSETS.fetch(request);
-    try { return await api(request, env, url); }
+    try { return await api(request, env, url, ctx); }
     catch (error) {
       if (!(error instanceof Problem)) console.error('API error', request.method, url.pathname);
       return json({ error: error instanceof Problem ? error.message : '服务暂不可用，请检查 Cloudflare 日志与 D1 迁移' }, error instanceof Problem ? error.status : 500);
@@ -296,7 +336,12 @@ export default {
     }) : Promise.resolve();
     const schedule = tick(env, config).then(async () => {
       const pending = await env.DB.prepare("SELECT 1 FROM runs WHERE delivery IN ('pending','sending') LIMIT 1").first();
-      if (pending && !(await wechatCall(env, 'deliver')).ok) throw new Error('WeChat delivery worker failed');
+      if (!pending) return;
+      if (config.notifyChannel === 'wechat') {
+        if (!(await wechatCall(env, 'deliver')).ok) throw new Error('WeChat delivery worker failed');
+      } else {
+        await deliverTelegramOrBoth(env, config, (runId, messages) => pushWeChatMessages(env, runId, messages));
+      }
     });
     const cleanup = event.scheduledTime % 86_400_000 === 0 ? prune(env.DB) : Promise.resolve();
     const results = await Promise.allSettled([poll, schedule, cleanup]);

@@ -8,6 +8,7 @@ import { changeTask, confirm, history, proposeDeletion, runMessages, saveTask, t
 import { chat, chatRich, memoryRows, parseTaskDraft, RECENT_DIALOG_KEY, storeMemory } from '../src/chat.ts';
 import { filterAndRankModels, listRemoteModels, model, modelWithSearch, nativeSearchKind } from '../src/model.ts';
 import { execute, externalSearch, feed, sanitizeNewsText } from '../src/tools.ts';
+import { deliverTelegramOrBoth, handleTelegramWebhook, loadTelegram, setupTelegram, splitTelegramText, telegramStatus, testTelegram, unbindTelegram } from '../src/telegram.ts';
 
 function environment() {
   const sql = new DatabaseSync(':memory:');
@@ -839,5 +840,138 @@ test('custom model retries transient HTTP 503 and falls back to Workers AI unles
     );
     assert.equal(fetchCount, 1);
     assert.equal(fallbackUsed, false);
+  } finally { globalThis.fetch = original; }
+});
+
+test('Telegram setup, secret-verified webhook binding, stranger isolation, owner commands, and dual delivery', async () => {
+  const { env } = environment();
+  const baseCfg = await settings(env.DB);
+  assert.equal(baseCfg.notifyChannel, 'wechat');
+  assert.throws(() => editSettings({ notifyChannel: 'invalid' }, baseCfg), /推送通道/);
+
+  // 1. Long text chunking respects maxLen without losing content
+  const longBody = Array.from({ length: 120 }, (_, i) => `第 ${i + 1} 条资讯摘要内容测试数据。`).join('\n');
+  const chunks = splitTelegramText(longBody, 500);
+  assert.ok(chunks.length >= 3);
+  assert.ok(chunks.every(c => c.length <= 500));
+  assert.match(chunks[0], /第 1 条/);
+  assert.match(chunks[chunks.length - 1], /第 120 条/);
+
+  // Mock api.telegram.org
+  const sentMessages: { chat_id: string; text: string }[] = [];
+  let registeredSecret = '';
+  let deletedWebhook = false;
+  const original = globalThis.fetch;
+  globalThis.fetch = async (input, init) => {
+    const href = String(input);
+    const bodyObj = init?.body ? JSON.parse(String(init.body)) : {};
+    if (href.endsWith('/getMe')) {
+      return Response.json({ ok: true, result: { id: 998877, username: 'clawtask_test_bot', first_name: 'ClawTask Test' } });
+    }
+    if (href.endsWith('/setWebhook')) {
+      registeredSecret = bodyObj.secret_token;
+      return Response.json({ ok: true, result: true });
+    }
+    if (href.endsWith('/setMyCommands') || href.endsWith('/sendChatAction')) {
+      return Response.json({ ok: true, result: true });
+    }
+    if (href.endsWith('/sendMessage')) {
+      sentMessages.push({ chat_id: String(bodyObj.chat_id), text: String(bodyObj.text) });
+      return Response.json({ ok: true, result: { message_id: sentMessages.length } });
+    }
+    if (href.endsWith('/deleteWebhook')) {
+      deletedWebhook = true;
+      return Response.json({ ok: true, result: true });
+    }
+    return new Response('', { status: 404 });
+  };
+
+  try {
+    // 2. Setup Bot Token & webhook
+    const setupRes = await setupTelegram(env, baseCfg, '123456789:TEST_TOKEN_ABCDEFGHIJKLMNOPQRSTUV', 'https://clawtask.example.com');
+    assert.equal(setupRes.configured, true);
+    assert.equal(setupRes.bound, false);
+    assert.equal(setupRes.botUsername, 'clawtask_test_bot');
+    assert.ok(setupRes.bindCode.length >= 6);
+    assert.equal(setupRes.deepLink, `https://t.me/clawtask_test_bot?start=${setupRes.bindCode}`);
+    assert.ok(registeredSecret.length >= 32);
+
+    const makeWebhookReq = (update: unknown, secret = registeredSecret) => new Request('https://clawtask.example.com/api/telegram/webhook', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...(secret ? { 'X-Telegram-Bot-Api-Secret-Token': secret } : {}) },
+      body: JSON.stringify(update)
+    });
+
+    // 3. Reject missing / wrong webhook secret
+    assert.equal((await handleTelegramWebhook(makeWebhookReq({ update_id: 1 }, 'wrong-secret'), env)).status, 403);
+
+    // 4. Owner binds via /start <bindCode>
+    const bindRes = await handleTelegramWebhook(makeWebhookReq({
+      update_id: 100,
+      message: { chat: { id: 555001, type: 'private' }, from: { id: 555001, is_bot: false, first_name: 'Alice', username: 'alice' }, text: '/start ' + setupRes.bindCode }
+    }), env);
+    assert.equal(bindRes.status, 200);
+    assert.equal(sentMessages.length, 1);
+    assert.match(sentMessages[0].text, /绑定成功/);
+    const afterBind = await telegramStatus(env, baseCfg);
+    assert.equal(afterBind.bound, true);
+    assert.equal(afterBind.ownerName, 'Alice (@alice)');
+    assert.equal(afterBind.bindCode, '');
+
+    // 5. Stranger message is strictly ignored (0 replies, 0 AI calls)
+    let aiCalls = 0;
+    env.AI = { run: async () => { aiCalls++; return { response: { action: 'reply', reply: '你好，这是 AI 回复' } }; } } as unknown as Ai;
+    await handleTelegramWebhook(makeWebhookReq({
+      update_id: 101,
+      message: { chat: { id: 999999, type: 'private' }, from: { id: 999999, is_bot: false, first_name: 'Mallory' }, text: '目前有什么任务' }
+    }), env);
+    assert.equal(sentMessages.length, 1);
+    assert.equal(aiCalls, 0);
+
+    // 6. Owner sends AI-free /tasks and ping, plus duplicate update_id dedup
+    await saveTask(env.DB, baseCfg, reminder('晨间提醒'));
+    await handleTelegramWebhook(makeWebhookReq({
+      update_id: 102,
+      message: { chat: { id: 555001, type: 'private' }, from: { id: 555001, is_bot: false, first_name: 'Alice' }, text: '/tasks@clawtask_test_bot' }
+    }), env);
+    assert.equal(sentMessages.length, 2);
+    assert.match(sentMessages[1].text, /晨间提醒/);
+    assert.equal(aiCalls, 0);
+
+    // Duplicate update_id 102 should NOT send twice
+    await handleTelegramWebhook(makeWebhookReq({
+      update_id: 102,
+      message: { chat: { id: 555001, type: 'private' }, from: { id: 555001, is_bot: false, first_name: 'Alice' }, text: '/tasks' }
+    }), env);
+    assert.equal(sentMessages.length, 2);
+
+    // 7. Test message endpoint works
+    await testTelegram(env);
+    assert.equal(sentMessages.length, 3);
+    assert.match(sentMessages[2].text, /测试消息/);
+
+    // 8. Dual delivery: 'telegram' succeeds cleanly; 'both' delivers TG even if WeChat returns -2!
+    const tgCfg = editSettings({ notifyChannel: 'telegram' }, baseCfg);
+    const task = await saveTask(env.DB, tgCfg, reminder('定时测试'));
+    await env.DB.prepare("INSERT INTO runs(id,task_id,title,definition,scheduled_at,manual,status,ready_at,result,delivery) VALUES(?,?,?,?,?,0,'success',?,?, 'pending')")
+      .bind('run-tg-1', task.id, '定时测试', JSON.stringify(task.definition), Date.now(), Date.now(), 'TG 推送成功内容').run();
+    await deliverTelegramOrBoth(env, tgCfg);
+    const r1 = await env.DB.prepare('SELECT delivery,delivery_error FROM runs WHERE id=?').bind('run-tg-1').first<{ delivery: string; delivery_error: string | null }>();
+    assert.equal(r1?.delivery, 'accepted');
+    assert.equal(r1?.delivery_error, null);
+    assert.match(sentMessages[sentMessages.length - 1].text, /TG 推送成功内容/);
+
+    const bothCfg = editSettings({ notifyChannel: 'both' }, baseCfg);
+    await env.DB.prepare("INSERT INTO runs(id,task_id,title,definition,scheduled_at,manual,status,ready_at,result,delivery) VALUES(?,?,?,?,?,0,'success',?,?, 'pending')")
+      .bind('run-both-1', task.id, '双推测试', JSON.stringify(task.definition), Date.now(), Date.now(), '双推正文').run();
+    await deliverTelegramOrBoth(env, bothCfg, async () => ({ ok: false, blocked: false, error: 'iLink 返回错误 -2' }));
+    const r2 = await env.DB.prepare('SELECT delivery,delivery_error FROM runs WHERE id=?').bind('run-both-1').first<{ delivery: string; delivery_error: string | null }>();
+    assert.equal(r2?.delivery, 'accepted');
+    assert.match(r2?.delivery_error ?? '', /Telegram 已送达.*iLink 返回错误 -2/);
+
+    // 9. Unbind deletes webhook & clears config
+    await unbindTelegram(env);
+    assert.equal(deletedWebhook, true);
+    assert.equal(await loadTelegram(env), null);
   } finally { globalThis.fetch = original; }
 });

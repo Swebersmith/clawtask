@@ -111,10 +111,11 @@ const policy = '你是 ClawTask 的智能任务助手，使用简体中文。请
   '- 在已有提醒同时增加资讯总结时，使用 update 修改原任务为 summary，params.reminder 写提醒文本，params.query 写总结范围。若有多个候选任务无法确定，请用 reply 询问。\n' +
   '- 通用 AI 新闻不需填 urls，程序提供默认 RSS。用户在一条消息中提出多个任务时，可用 create 的 tasks 数组一次创建。';
 
-const testRequest = /^(?:\/test|(?:(?:请|麻烦|你|先|帮我|给我)\s*)*(?:(?:发送|发|推送)(?:给我)?\s*(?:一[条个则]\s*)?(?:微信)?(?:测试|试发)消息|测试(?:一下)?微信(?:消息|推送)|试发(?:一条)?(?:微信)?消息)(?:我看看|试试|看看)?[。！!]?)(?:\s*)$/;
+const testRequest = /^(?:\/test(?:@\w+)?|(?:(?:请|麻烦|你|先|帮我|给我)\s*)*(?:(?:发送|发|推送)(?:给我)?\s*(?:一[条个则]\s*)?(?:微信|tg|telegram)?(?:测试|试发)消息|测试(?:一下)?(?:微信|tg|telegram)?(?:消息|推送)|试发(?:一条)?(?:微信|tg|telegram)?消息)(?:我看看|试试|看看)?[。！!]?)(?:\s*)$/i;
 const explicitKeepalive = /^(?:续期|保活|续一下|ping|签到)[。！!？?~～]?$/i;
 const shortKeepalive = /^(?:1|ok|收到|在吗|在不在|滴)[。！!？?~～]?$/i;
-const listTasksRequest = /^(?:\/tasks|任务列表|(?:(?:请|帮我|给我)?\s*(?:查看|看看|列出|显示)(?:一下)?\s*(?:我(?:目前|当前|现在)?的?|目前|当前|现在)?(?:所有|全部)?(?:有什么|有哪些|有啥)?(?:定时)?任务|(?:我(?:目前|当前|现在)?|目前|当前|现在)?\s*(?:有什么|有哪些|有啥)\s*(?:定时)?任务|我的(?:所有|全部)?(?:定时)?任务)[。！!？?]?)$/;
+const tgPing = /^(?:ping|在吗|在不在)[。！!？?~～]?$/i;
+const listTasksRequest = /^(?:\/tasks(?:@\w+)?|任务列表|(?:(?:请|帮我|给我)?\s*(?:查看|看看|列出|显示)(?:一下)?\s*(?:我(?:目前|当前|现在)?的?|目前|当前|现在)?(?:所有|全部)?(?:有什么|有哪些|有啥)?(?:定时)?任务|(?:我(?:目前|当前|现在)?|目前|当前|现在)?\s*(?:有什么|有哪些|有啥)\s*(?:定时)?任务|我的(?:所有|全部)?(?:定时)?任务)[。！!？?]?)$/i;
 const clockChange = /\d{1,2}[:：]\d{2}|[\d零〇一二两三四五六七八九十]+\s*(?:点|时)|凌晨|早上|上午|中午|下午|傍晚|晚上|夜间|提前|推迟|延后|几点|改时间/;
 const scheduleChange = /每天|每日|每周|每月|每年|每隔|间隔|工作日|周[一二三四五六日天末]|(?:今天|明天|后天)(?:执行|运行|提醒)|时区|(?:\d|[一二三四五六七八九十]+)[月号日年]|\d\s*(?:分钟|小时|天|周)|\bcron\b/i;
 
@@ -281,7 +282,7 @@ function formatTaskDetailCard(header: string, card: ChatTaskCard, extraNote = ''
     '🏷️ 类型：' + card.typeLabel,
     '⏰ 计划：' + card.scheduleText + '（' + card.definition.schedule.timezone + '）',
     '🗓️ 下次执行：' + card.nextText,
-    '🔔 微信推送：' + (card.notify ? '已开启' : '已关闭')
+    '🔔 消息推送：' + (card.notify ? '已开启' : '已关闭')
   ];
   const p = card.definition.params;
   if (card.type === 'reminder' && p.text) lines.push('💬 提醒内容：' + p.text.slice(0, 120));
@@ -358,9 +359,13 @@ export async function chatRich(
   const trimmedPrompt = prompt.trim();
   if (testRequest.test(trimmedPrompt)) {
     if (channel.startsWith('wx:')) return { reply: '✅ 这是一条 ClawTask 测试消息，说明你的微信双向对话已正常连通！', action: 'test' };
-    if (!options?.sendTest) throw new Problem('当前入口无法测试微信推送');
+    if (channel.startsWith('tg:')) return { reply: '✅ 这是一条 ClawTask Telegram 测试消息，双向对话与推送通道正常连通！', action: 'test' };
+    if (!options?.sendTest) throw new Problem('当前入口无法测试消息推送');
     await options.sendTest();
-    return { reply: '✅ 微信接口已接受测试消息，请在微信客户端中查收。', action: 'test' };
+    return { reply: '✅ 推送接口已接受测试消息，请在对应客户端中查收。', action: 'test' };
+  }
+  if (channel.startsWith('tg:') && tgPing.test(trimmedPrompt)) {
+    return { reply: '✅ Telegram 助手在线，通道永久有效无需续期！', action: 'keepalive' };
   }
   if (channel.startsWith('wx:') && (explicitKeepalive.test(trimmedPrompt) || shortKeepalive.test(trimmedPrompt))) {
     let isNumberedAnswer = false;
